@@ -2,6 +2,7 @@ import assert from 'node:assert/strict';
 import { describe, it } from 'node:test';
 import {
   buildIssueGitIndex,
+  buildIssueTimeline,
   extractIssueNumberFromBranch,
   extractIssueNumbersFromText,
   groupIssuesByRelease,
@@ -351,5 +352,122 @@ describe('issue-links helpers', () => {
     const fallbackIndex = buildIssueGitIndex({ commits: customCommits, tags, headSha: c2 });
     assert.equal(fallbackIndex.unreleasedCommitCount, 1);
     assert.equal(fallbackIndex.issues['3'].hasUnreleasedCommits, true);
+  });
+
+  it('indexes linked local/remote branches with sorting and builds unified issue timelines', () => {
+    const c1 = '1'.repeat(40);
+    const c2 = '2'.repeat(40);
+    const cBranchOnly = '3'.repeat(40);
+
+    const commits = [
+      {
+        sha: c2,
+        shortSha: '2222222',
+        parents: [c1],
+        refs: [{ type: 'branch', name: 'feat/#9-timeline', isHead: true }],
+        authorName: 'Alice',
+        authorEmail: 'a@example.com',
+        authoredAt: '2026-12-28T10:00:00Z',
+        subject: 'feat: timeline UI (#9)',
+      },
+      {
+        sha: c1,
+        shortSha: '1111111',
+        parents: [],
+        refs: [
+          { type: 'branch', name: 'main' },
+          { type: 'tag', name: 'v1.0.0' },
+        ],
+        authorName: 'Alice',
+        authorEmail: 'a@example.com',
+        authoredAt: '2026-12-27T10:00:00Z',
+        subject: 'init (#9)',
+      },
+    ];
+    const tags = [
+      { name: 'v1.0.0', sha: c1, date: '2026-12-27T12:00:00Z', message: 'Release 1.0' },
+    ];
+    const branches = [
+      {
+        name: 'origin/feat/#9-timeline',
+        scope: 'remote',
+        sha: c2,
+        shortSha: '2222222',
+        isHead: false,
+        upstream: null,
+        ahead: 0,
+        behind: 0,
+        gone: false,
+        committerDate: '2026-12-28T10:00:00Z',
+      },
+      {
+        name: 'feat/#9-timeline',
+        scope: 'local',
+        sha: c2,
+        shortSha: '2222222',
+        isHead: true,
+        upstream: 'origin/feat/#9-timeline',
+        ahead: 1,
+        behind: 0,
+        gone: false,
+        committerDate: '2026-12-28T09:00:00Z',
+      },
+      {
+        name: 'feat/#12-fresh-branch',
+        scope: 'local',
+        sha: cBranchOnly,
+        shortSha: '3333333',
+        isHead: false,
+        upstream: null,
+        ahead: 0,
+        behind: 0,
+        gone: false,
+        committerDate: '2026-12-28T11:00:00Z',
+      },
+    ];
+
+    const index = buildIssueGitIndex({ commits, tags, branches, headSha: c2 });
+    // Local HEAD branch sorts before remote
+    assert.deepEqual(
+      index.issues['9'].branches.map((b) => `${b.scope}:${b.name}`),
+      ['local:feat/#9-timeline', 'remote:origin/feat/#9-timeline'],
+    );
+    assert.equal(index.issues['9'].branches[0].ahead, 1);
+
+    // Branch with 0 commits still appears in issues map
+    assert.deepEqual(index.issues['12'].commitShas, []);
+    assert.equal(index.issues['12'].branches.length, 1);
+    assert.equal(index.issues['12'].branches[0].name, 'feat/#12-fresh-branch');
+
+    // Unified timeline for #9 merges branch badges onto commit c2 and sorts newest-first
+    const timeline9 = buildIssueTimeline({
+      link: index.issues['9'],
+      commitsBySha: index.commitsBySha,
+      tags: index.tags,
+      driveLink: {
+        fileId: 'drive-abc',
+        fileName: '[완료]_타임라인.md',
+        completed: true,
+        completedAt: '2026-12-28T12:00:00Z',
+        updatedAt: '2026-12-28T12:00:00Z',
+        driveUrl: 'https://drive.google.com/open?id=drive-abc',
+      },
+    });
+    assert.deepEqual(
+      timeline9.map((e) => e.kind),
+      ['drive', 'commit', 'release', 'commit'],
+    );
+    assert.equal(timeline9[1].branches.length, 2);
+
+    // Standalone branch timeline event for #12 (no matching commit)
+    const timeline12 = buildIssueTimeline({
+      link: index.issues['12'],
+      commitsBySha: index.commitsBySha,
+      tags: index.tags,
+      driveLink: null,
+    });
+    assert.equal(timeline12.length, 1);
+    assert.equal(timeline12[0].kind, 'branch');
+    assert.equal(timeline12[0].branch.name, 'feat/#12-fresh-branch');
   });
 });

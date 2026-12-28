@@ -709,6 +709,18 @@ export function App() {
     );
   };
 
+  const jumpToBranchCommits = (branchName: string, issueNumber?: number) => {
+    const gitTarget = activeGitTargetPathRef.current;
+    if (!gitTarget) return;
+    setActiveTab('git-graph');
+    void graph.showBranchCommits(
+      gitTarget,
+      branchName,
+      issueNumber,
+      () => activeGitTargetPathRef.current === gitTarget,
+    );
+  };
+
   const handleSelectSubRepo = (nextSubRepoPath: string) => {
     const nextSub = target.selectSubRepo(nextSubRepoPath);
     issues.clear();
@@ -989,6 +1001,7 @@ export function App() {
               }}
               onJumpToIssueCommits={jumpToIssueCommits}
               onJumpToTagCommits={jumpToTagCommits}
+              onJumpToBranchCommits={jumpToBranchCommits}
             />
           ) : null}
         </TabsContent>

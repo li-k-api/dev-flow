@@ -63,7 +63,8 @@ export function registerGitRoutes(router, ctx) {
     const tag = url.searchParams.get('tag')?.trim() || '';
     const prevTag = url.searchParams.get('prevTag')?.trim() || '';
     const fromTag = url.searchParams.get('fromTag')?.trim() || '';
-    const SAFE_REF_RE = /^(?!-)(?!.*\.\.)[A-Za-z0-9._/@+-]{1,128}$/;
+    const branch = url.searchParams.get('branch')?.trim() || '';
+    const SAFE_REF_RE = /^(?!-)(?!.*\.\.)[A-Za-z0-9._/@+#-]{1,128}$/;
     if (tag && !SAFE_REF_RE.test(tag)) {
       sendJson(res, 400, { error: 'Invalid tag' });
       return;
@@ -74,6 +75,10 @@ export function registerGitRoutes(router, ctx) {
     }
     if (fromTag && !SAFE_REF_RE.test(fromTag)) {
       sendJson(res, 400, { error: 'Invalid fromTag' });
+      return;
+    }
+    if (branch && !SAFE_REF_RE.test(branch)) {
+      sendJson(res, 400, { error: 'Invalid branch' });
       return;
     }
 
@@ -96,6 +101,7 @@ export function registerGitRoutes(router, ctx) {
     if (tag) graphOpts.tag = tag;
     if (prevTag) graphOpts.prevTag = prevTag;
     if (fromTag) graphOpts.fromTag = fromTag;
+    if (branch) graphOpts.branch = branch;
     const graph =
       typeof git.getGitGraph === 'function'
         ? await git.getGitGraph(gitInfo.repoPath, graphOpts)

@@ -130,11 +130,17 @@ function isMainOrHeadRef(ref) {
 }
 
 /**
- * Build an O(V+E) tag ownership and issue-commit index from topological commits and tags.
+ * Build an O(V+E) tag ownership and issue-commit/branch index from topological commits, tags, and branches.
  */
-export function buildIssueGitIndex({ commits = [], tags = [], headSha = null } = {}) {
+export function buildIssueGitIndex({
+  commits = [],
+  tags = [],
+  branches = [],
+  headSha = null,
+} = {}) {
   const commitList = Array.isArray(commits) ? commits : [];
   const tagList = Array.isArray(tags) ? tags : [];
+  const branchList = Array.isArray(branches) ? branches : [];
   const commitMap = new Map();
   for (const c of commitList) {
     if (c?.sha) commitMap.set(c.sha, c);
@@ -255,8 +261,39 @@ export function buildIssueGitIndex({ commits = [], tags = [], headSha = null } =
   const tagIndexByName = new Map(tagList.map((t, idx) => [t.name, idx]));
   const tagDateByName = new Map(tagList.map((t) => [t.name, Date.parse(t.date || '')]));
 
+  const issueToBranches = new Map();
+  for (const b of branchList) {
+    if (!b?.name) continue;
+    const num = extractIssueNumberFromBranch(b.name);
+    if (num === null) continue;
+    let mapByKey = issueToBranches.get(num);
+    if (!mapByKey) {
+      mapByKey = new Map();
+      issueToBranches.set(num, mapByKey);
+    }
+    const scope = b.scope === 'remote' ? 'remote' : 'local';
+    const key = `${scope}:${b.name}`;
+    if (!mapByKey.has(key)) {
+      mapByKey.set(key, {
+        name: b.name,
+        scope,
+        sha: b.sha || '',
+        shortSha: b.shortSha || (b.sha ? b.sha.slice(0, 7) : ''),
+        isHead: Boolean(b.isHead),
+        upstream: b.upstream || null,
+        ahead: Number.isFinite(Number(b.ahead)) ? Number(b.ahead) : 0,
+        behind: Number.isFinite(Number(b.behind)) ? Number(b.behind) : 0,
+        gone: Boolean(b.gone),
+        committerDate: b.committerDate || '',
+      });
+    }
+  }
+
+  const allIssueNumbers = new Set([...issueToShas.keys(), ...issueToBranches.keys()]);
+
   const issues = {};
-  for (const [num, rawShas] of issueToShas.entries()) {
+  for (const num of allIssueNumbers) {
+    const rawShas = issueToShas.get(num) || [];
     const shas = [...new Set(rawShas)];
     const uniqueTagsSet = new Set();
     for (const sha of shas) {
@@ -289,11 +326,21 @@ export function buildIssueGitIndex({ commits = [], tags = [], headSha = null } =
       }
     }
 
+    const branchMap = issueToBranches.get(num);
+    const sortedBranches = branchMap
+      ? [...branchMap.values()].sort((a, b) => {
+          if (a.isHead !== b.isHead) return a.isHead ? -1 : 1;
+          if (a.scope !== b.scope) return a.scope === 'local' ? -1 : 1;
+          return String(b.committerDate || '').localeCompare(String(a.committerDate || ''));
+        })
+      : [];
+
     issues[String(num)] = {
       commitShas: shas,
       tags: uniqueTags,
       releaseTag,
       hasUnreleasedCommits: unreleasedMainCommits.length > 0,
+      branches: sortedBranches,
     };
   }
 
@@ -310,6 +357,99 @@ export function buildIssueGitIndex({ commits = [], tags = [], headSha = null } =
     issues,
     commitsBySha,
   };
+}
+
+const TIMELINE_KIND_PRIORITY = {
+  release: 4,
+  drive: 3,
+  branch: 2,
+  commit: 1,
+};
+
+/**
+ * Build a newest-first unified timeline combining commits, standalone branches,
+ * release tag, and linked Google Drive document for a single issue.
+ */
+export function buildIssueTimeline({
+  link = null,
+  commitsBySha = {},
+  tags = [],
+  driveLink = null,
+} = {}) {
+  const linkedBranches = Array.isArray(link?.branches) ? link.branches : [];
+  const branchesBySha = new Map();
+  for (const b of linkedBranches) {
+    if (!b?.sha) continue;
+    let list = branchesBySha.get(b.sha);
+    if (!list) {
+      list = [];
+      branchesBySha.set(b.sha, list);
+    }
+    list.push(b);
+  }
+
+  const events = [];
+  const emittedCommitShas = new Set();
+
+  for (const sha of link?.commitShas || []) {
+    const commit = commitsBySha?.[sha];
+    if (!commit) continue;
+    emittedCommitShas.add(commit.sha);
+    events.push({
+      kind: 'commit',
+      id: `commit:${commit.sha}`,
+      timestamp: commit.authoredAt || '',
+      sha: commit.sha,
+      shortSha: commit.shortSha,
+      subject: commit.subject,
+      tag: commit.tag ?? null,
+      branches: branchesBySha.get(commit.sha) || [],
+    });
+  }
+
+  for (const b of linkedBranches) {
+    if (b?.sha && emittedCommitShas.has(b.sha)) continue;
+    events.push({
+      kind: 'branch',
+      id: `branch:${b.scope}:${b.name}`,
+      timestamp: b.committerDate || '',
+      branch: b,
+    });
+  }
+
+  if (link?.releaseTag) {
+    const tagObj = (Array.isArray(tags) ? tags : []).find((t) => t?.name === link.releaseTag);
+    events.push({
+      kind: 'release',
+      id: `release:${link.releaseTag}`,
+      timestamp: tagObj?.date || '',
+      tagName: link.releaseTag,
+      prevTag: tagObj?.prevTag ?? null,
+    });
+  }
+
+  if (driveLink?.fileId) {
+    events.push({
+      kind: 'drive',
+      id: `drive:${driveLink.fileId}`,
+      timestamp: driveLink.completedAt || driveLink.updatedAt || '',
+      driveLink,
+    });
+  }
+
+  events.sort((a, b) => {
+    const aTs = Date.parse(a.timestamp || '');
+    const bTs = Date.parse(b.timestamp || '');
+    const aValid = !Number.isNaN(aTs);
+    const bValid = !Number.isNaN(bTs);
+    if (aValid && bValid && aTs !== bTs) return bTs - aTs;
+    if (aValid !== bValid) return aValid ? -1 : 1;
+    const pDiff = (TIMELINE_KIND_PRIORITY[b.kind] || 0) - (TIMELINE_KIND_PRIORITY[a.kind] || 0);
+    if (pDiff !== 0) return pDiff;
+    return a.id.localeCompare(b.id);
+  });
+
+  return events;
 }
 
 /**

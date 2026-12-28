@@ -5,6 +5,7 @@ import {
   ChevronsDownUp,
   ChevronsUpDown,
   ExternalLink,
+  FileText,
   GitBranch,
   GitCommitHorizontal,
   Loader2,
@@ -26,13 +27,13 @@ import { useScrollMemory } from '@/lib/use-scroll-memory';
 import { formatShortTime, safeExternalUrl } from '@/lib/utils';
 import type {
   GitHubIssue,
-  IndexedCommit,
+  IssueDriveLinkInfo,
   IssueGitLink,
   IssueGitLinksResponse,
   IssueViewMode,
   SubRepoInfo,
 } from '@/types';
-import { groupIssuesByRelease } from '../../../../../src/issue-links.mjs';
+import { buildIssueTimeline, groupIssuesByRelease } from '../../../../../src/issue-links.mjs';
 import { renderMarkdownToSafeHtml } from '../../../../../src/preview-parsers.mjs';
 
 interface IssuesTabProps {
@@ -64,6 +65,7 @@ interface IssuesTabProps {
   onPostComment: (num: number, body: string) => Promise<void>;
   onJumpToIssueCommits: (issueNumber: number, focusSha?: string) => void;
   onJumpToTagCommits: (tagName: string, prevTag: string | null, isUnreleased?: boolean) => void;
+  onJumpToBranchCommits: (branchName: string, issueNumber?: number) => void;
 }
 
 interface IssueRowProps {
@@ -71,6 +73,7 @@ interface IssueRowProps {
   isBranchIssue: boolean;
   gitBranch: string | null;
   link: IssueGitLink | null;
+  driveLink: IssueDriveLinkInfo | null;
   showReleaseBadge: boolean;
   onSelectIssue: (num: number) => void;
   onJumpToIssueCommits: (issueNumber: number) => void;
@@ -81,12 +84,14 @@ function IssueRow({
   isBranchIssue,
   gitBranch,
   link,
+  driveLink,
   showReleaseBadge,
   onSelectIssue,
   onJumpToIssueCommits,
 }: IssueRowProps) {
   const isClosed = String(issue.state).toUpperCase() === 'CLOSED';
   const commitCount = link?.commitShas?.length ?? 0;
+  const linkedBranches = link?.branches || [];
 
   const metaItems: string[] = [];
   for (const lbl of (issue.labels || []).slice(0, 2)) {
@@ -129,6 +134,31 @@ function IssueRow({
               >
                 <GitBranch className="h-2.5 w-2.5" />
                 현재 브랜치
+              </span>
+            ) : linkedBranches.length > 0 ? (
+              <span
+                className="inline-flex max-w-[140px] items-center gap-1 rounded border border-[var(--ui-border-strong)] bg-[var(--ui-subtle)] px-1.5 py-[0.5px] font-mono-code text-[10.5px] text-[var(--ui-soft)]"
+                title={linkedBranches.map((b) => b.name).join(', ')}
+              >
+                <GitBranch className="h-2.5 w-2.5 shrink-0" />
+                <span className="truncate">
+                  {linkedBranches.length === 1
+                    ? linkedBranches[0].name
+                    : `브랜치 ${linkedBranches.length}`}
+                </span>
+              </span>
+            ) : null}
+            {driveLink ? (
+              <span
+                className={`inline-flex items-center gap-0.5 rounded border px-1.5 py-[0.5px] text-[10.5px] font-medium ${
+                  driveLink.completed
+                    ? 'border-[color-mix(in_srgb,var(--ui-ok)_35%,transparent)] bg-[color-mix(in_srgb,var(--ui-ok)_10%,transparent)] text-[var(--ui-ok)]'
+                    : 'border-[var(--ui-border-strong)] bg-[var(--ui-subtle)] text-[var(--ui-soft)]'
+                }`}
+                title={driveLink.fileName}
+              >
+                <FileText className="h-2.5 w-2.5 shrink-0" />
+                {driveLink.completed ? 'Drive 완료' : 'Drive'}
               </span>
             ) : null}
             {showReleaseBadge && link?.releaseTag ? (
@@ -195,10 +225,12 @@ export function IssuesTab({
   onPostComment,
   onJumpToIssueCommits,
   onJumpToTagCommits,
+  onJumpToBranchCommits,
 }: IssuesTabProps) {
   const [commentText, setCommentText] = useState('');
   const [submittingComment, setSubmittingComment] = useState(false);
   const [sectionOpen, setSectionOpen] = useState<Record<string, boolean>>({});
+  const [showAllTimeline, setShowAllTimeline] = useState(false);
   // List and detail scroll separately; the list stays mounted (hidden) under an open issue.
   const listScroll = useScrollMemory(
     `issues:${repoPath ?? ''}:${issueView}`,
@@ -215,6 +247,10 @@ export function IssuesTab({
   }, [repoPath]);
 
   const selectedIssueNumber = selectedDetail?.number;
+  useEffect(() => {
+    setShowAllTimeline(false);
+  }, [selectedIssueNumber]);
+
   useEffect(() => {
     const detailContainer = detailScroll.ref.current;
     if (!detailContainer || selectedIssueNumber === undefined) return;
@@ -310,10 +346,17 @@ export function IssuesTab({
     const isBranchIssue = branchIssueNumber === selectedDetail.number;
     const labels = (selectedDetail.labels || []).map((l) => l.name).filter(Boolean);
     const link = gitLinks?.issues?.[String(selectedDetail.number)] ?? null;
-    const linkedCommits: IndexedCommit[] = (link?.commitShas || [])
-      .map((sha) => gitLinks?.commitsBySha?.[sha])
-      .filter((c): c is IndexedCommit => Boolean(c));
-    const visibleCommits = linkedCommits.slice(0, 6);
+    const linkedBranches = link?.branches || [];
+    const linkedCommitCount = link?.commitShas?.length ?? 0;
+    const driveLink = gitLinks?.driveLinks?.[String(selectedDetail.number)] ?? null;
+    const timeline = buildIssueTimeline({
+      link,
+      commitsBySha: gitLinks?.commitsBySha,
+      tags: gitLinks?.tags,
+      driveLink,
+    });
+    const visibleTimeline = showAllTimeline ? timeline : timeline.slice(0, 8);
+    const hasAnyLink = linkedBranches.length > 0 || Boolean(driveLink) || timeline.length > 0;
 
     return (
       <div className="flex flex-col">
@@ -365,7 +408,7 @@ export function IssuesTab({
                   <Tag className="h-2.5 w-2.5" />
                   {link.releaseTag}
                 </span>
-              ) : isClosed && linkedCommits.length > 0 ? (
+              ) : isClosed && linkedCommitCount > 0 ? (
                 <span className="inline-flex items-center rounded border border-[var(--ui-border-strong)] bg-[var(--ui-subtle)] px-1.5 py-[0.5px] text-[10.5px] font-medium text-[var(--ui-soft)]">
                   미배포
                 </span>
@@ -438,14 +481,17 @@ export function IssuesTab({
             </div>
           </div>
 
-          {/* Linked Commits */}
-          <div className="space-y-2 border-b border-[var(--ui-border)] pb-4">
+          {/* Linked Resources & Timeline */}
+          <div className="space-y-3 border-b border-[var(--ui-border)] pb-4">
             <div className="flex items-center justify-between gap-2 text-xs font-medium text-[var(--ui-muted)]">
               <span className="inline-flex items-center gap-1.5">
                 <GitCommitHorizontal className="h-3.5 w-3.5" />
-                연결된 커밋 ({linkedCommits.length})
+                연결 리소스 & 타임라인
+                {timeline.length > 0 ? (
+                  <span className="font-mono-code tabular text-[11px]">({timeline.length})</span>
+                ) : null}
               </span>
-              {linkedCommits.length > 0 ? (
+              {linkedCommitCount > 0 ? (
                 <button
                   type="button"
                   onClick={() => onJumpToIssueCommits(selectedDetail.number)}
@@ -456,48 +502,229 @@ export function IssuesTab({
               ) : null}
             </div>
 
-            {linkedCommits.length > 0 ? (
-              <div className="divide-y divide-[var(--ui-border)] rounded-md border border-[var(--ui-border)] bg-[var(--ui-card)]">
-                {visibleCommits.map((commit) => (
+            {linkedBranches.length > 0 ? (
+              <div className="flex flex-wrap items-center gap-1.5">
+                {linkedBranches.map((b) => (
                   <button
-                    key={commit.sha}
+                    key={`${b.scope}:${b.name}`}
                     type="button"
-                    onClick={() => onJumpToIssueCommits(selectedDetail.number, commit.sha)}
-                    className="flex w-full items-center gap-2 px-2.5 py-2 text-left text-xs transition-colors hover:bg-[var(--ui-hover)] cursor-pointer"
+                    onClick={() => onJumpToBranchCommits(b.name, selectedDetail.number)}
+                    title={
+                      b.upstream
+                        ? `${b.name} (${b.upstream} 기준 +${b.ahead} / -${b.behind}${b.gone ? ', 원격 삭제됨' : ''})`
+                        : b.name
+                    }
+                    className={`inline-flex max-w-full items-center gap-1 rounded border px-2 py-1 text-[11px] transition-colors cursor-pointer ${
+                      b.isHead
+                        ? 'border-[color-mix(in_srgb,var(--ui-primary)_40%,transparent)] bg-[var(--ui-accent-soft)] text-[var(--ui-primary)] hover:brightness-105'
+                        : 'border-[var(--ui-border-strong)] bg-[var(--ui-card)] text-[var(--ui-fg)] hover:border-[var(--ui-primary)] hover:bg-[var(--ui-hover)]'
+                    }`}
                   >
-                    <span className="font-mono-code shrink-0 text-[11px] text-[var(--ui-primary)]">
-                      {commit.shortSha}
-                    </span>
-                    <span className="min-w-0 flex-1 truncate text-[var(--ui-fg)]">
-                      {commit.subject}
-                    </span>
-                    {commit.tag ? (
-                      <span className="font-mono-code shrink-0 rounded border border-[color-mix(in_srgb,var(--ui-warn)_35%,transparent)] bg-[color-mix(in_srgb,var(--ui-warn)_10%,transparent)] px-1 py-[0.5px] text-[10px] text-[var(--ui-warn)]">
-                        {commit.tag}
+                    <GitBranch className="h-3 w-3 shrink-0" />
+                    <span className="font-mono-code max-w-[180px] truncate">{b.name}</span>
+                    {b.isHead ? (
+                      <span className="rounded bg-[var(--ui-card)] px-1 py-[0.5px] text-[9.5px] font-semibold leading-none text-[var(--ui-primary)]">
+                        HEAD
+                      </span>
+                    ) : b.scope === 'remote' ? (
+                      <span className="rounded bg-[var(--ui-subtle)] px-1 py-[0.5px] text-[9.5px] leading-none text-[var(--ui-muted)]">
+                        원격
                       </span>
                     ) : null}
-                    {commit.authoredAt ? (
-                      <span className="tabular shrink-0 text-[11px] text-[var(--ui-muted)]">
-                        {formatShortTime(commit.authoredAt)}
+                    {b.gone ? (
+                      <span className="font-mono-code text-[10px] text-[var(--ui-bad)]">gone</span>
+                    ) : b.ahead > 0 || b.behind > 0 ? (
+                      <span className="font-mono-code tabular inline-flex items-center gap-0.5 text-[10px]">
+                        {b.ahead > 0 ? (
+                          <span className="text-[var(--ui-ok)]">+{b.ahead}</span>
+                        ) : null}
+                        {b.behind > 0 ? (
+                          <span className="text-[var(--ui-warn)]">-{b.behind}</span>
+                        ) : null}
                       </span>
                     ) : null}
                   </button>
                 ))}
-                {linkedCommits.length > 6 ? (
+              </div>
+            ) : null}
+
+            {driveLink ? (
+              <div className="flex items-center justify-between gap-2 rounded-md border border-[var(--ui-border)] bg-[var(--ui-card)] px-2.5 py-2 text-xs">
+                <div className="flex min-w-0 flex-1 items-center gap-2">
+                  <FileText
+                    className={`h-3.5 w-3.5 shrink-0 ${
+                      driveLink.completed ? 'text-[var(--ui-ok)]' : 'text-[var(--ui-primary)]'
+                    }`}
+                  />
+                  <span
+                    className="min-w-0 flex-1 truncate text-[var(--ui-fg)]"
+                    title={driveLink.fileName}
+                  >
+                    {driveLink.fileName}
+                  </span>
+                  <span
+                    className={`shrink-0 rounded border px-1.5 py-[0.5px] text-[10px] font-medium ${
+                      driveLink.completed
+                        ? 'border-[color-mix(in_srgb,var(--ui-ok)_35%,transparent)] bg-[color-mix(in_srgb,var(--ui-ok)_10%,transparent)] text-[var(--ui-ok)]'
+                        : 'border-[var(--ui-border-strong)] bg-[var(--ui-subtle)] text-[var(--ui-soft)]'
+                    }`}
+                  >
+                    {driveLink.completed ? '완료' : '연동됨'}
+                  </span>
+                </div>
+                <a
+                  href={safeExternalUrl(driveLink.driveUrl)}
+                  target="_blank"
+                  rel="noopener noreferrer"
+                  className="inline-flex shrink-0 items-center gap-1 text-[11px] font-medium text-[var(--ui-primary)] hover:underline"
+                >
+                  열기
+                  <ExternalLink className="h-3 w-3" />
+                </a>
+              </div>
+            ) : null}
+
+            {timeline.length > 0 ? (
+              <div className="overflow-hidden rounded-md border border-[var(--ui-border)] bg-[var(--ui-card)]">
+                <ul className="relative divide-y divide-[var(--ui-border)]">
+                  {visibleTimeline.map((event) => {
+                    if (event.kind === 'commit') {
+                      return (
+                        <li key={event.id}>
+                          <button
+                            type="button"
+                            onClick={() => onJumpToIssueCommits(selectedDetail.number, event.sha)}
+                            className="flex w-full items-start gap-2 px-2.5 py-2 text-left text-xs transition-colors hover:bg-[var(--ui-hover)] cursor-pointer"
+                          >
+                            <GitCommitHorizontal className="mt-0.5 h-3.5 w-3.5 shrink-0 text-[var(--ui-primary)]" />
+                            <div className="min-w-0 flex-1 space-y-0.5">
+                              <div className="flex items-center gap-1.5">
+                                <span className="font-mono-code shrink-0 text-[11px] text-[var(--ui-primary)]">
+                                  {event.shortSha}
+                                </span>
+                                <span className="min-w-0 flex-1 truncate text-[var(--ui-fg)]">
+                                  {event.subject}
+                                </span>
+                              </div>
+                              {event.tag || event.branches.length > 0 ? (
+                                <div className="flex flex-wrap items-center gap-1">
+                                  {event.tag ? (
+                                    <span className="font-mono-code rounded border border-[color-mix(in_srgb,var(--ui-warn)_35%,transparent)] bg-[color-mix(in_srgb,var(--ui-warn)_10%,transparent)] px-1 py-[0.5px] text-[10px] text-[var(--ui-warn)]">
+                                      {event.tag}
+                                    </span>
+                                  ) : null}
+                                  {event.branches.slice(0, 2).map((b) => (
+                                    <span
+                                      key={`${b.scope}:${b.name}`}
+                                      className="font-mono-code inline-flex items-center gap-0.5 rounded border border-[var(--ui-border-strong)] bg-[var(--ui-subtle)] px-1 py-[0.5px] text-[10px] text-[var(--ui-soft)]"
+                                    >
+                                      <GitBranch className="h-2.5 w-2.5" />
+                                      {b.name}
+                                    </span>
+                                  ))}
+                                </div>
+                              ) : null}
+                            </div>
+                            {event.timestamp ? (
+                              <span className="tabular shrink-0 text-[11px] text-[var(--ui-muted)]">
+                                {formatShortTime(event.timestamp)}
+                              </span>
+                            ) : null}
+                          </button>
+                        </li>
+                      );
+                    }
+                    if (event.kind === 'branch') {
+                      const b = event.branch;
+                      return (
+                        <li key={event.id}>
+                          <button
+                            type="button"
+                            onClick={() => onJumpToBranchCommits(b.name, selectedDetail.number)}
+                            className="flex w-full items-center gap-2 px-2.5 py-2 text-left text-xs transition-colors hover:bg-[var(--ui-hover)] cursor-pointer"
+                          >
+                            <GitBranch className="h-3.5 w-3.5 shrink-0 text-[var(--ui-ok)]" />
+                            <span className="font-mono-code min-w-0 flex-1 truncate text-[var(--ui-fg)]">
+                              {b.name}
+                            </span>
+                            <span className="shrink-0 text-[10.5px] text-[var(--ui-muted)]">
+                              {b.scope === 'remote' ? '원격 브랜치' : '브랜치'}
+                            </span>
+                            {event.timestamp ? (
+                              <span className="tabular shrink-0 text-[11px] text-[var(--ui-muted)]">
+                                {formatShortTime(event.timestamp)}
+                              </span>
+                            ) : null}
+                          </button>
+                        </li>
+                      );
+                    }
+                    if (event.kind === 'release') {
+                      return (
+                        <li key={event.id}>
+                          <button
+                            type="button"
+                            onClick={() => onJumpToTagCommits(event.tagName, event.prevTag, false)}
+                            className="flex w-full items-center gap-2 px-2.5 py-2 text-left text-xs transition-colors hover:bg-[var(--ui-hover)] cursor-pointer"
+                          >
+                            <Tag className="h-3.5 w-3.5 shrink-0 text-[var(--ui-warn)]" />
+                            <span className="min-w-0 flex-1 truncate text-[var(--ui-fg)]">
+                              릴리즈 태그{' '}
+                              <span className="font-mono-code font-medium">{event.tagName}</span>
+                            </span>
+                            {event.timestamp ? (
+                              <span className="tabular shrink-0 text-[11px] text-[var(--ui-muted)]">
+                                {formatShortTime(event.timestamp)}
+                              </span>
+                            ) : null}
+                          </button>
+                        </li>
+                      );
+                    }
+                    return (
+                      <li key={event.id}>
+                        <a
+                          href={safeExternalUrl(event.driveLink.driveUrl)}
+                          target="_blank"
+                          rel="noopener noreferrer"
+                          className="flex w-full items-center gap-2 px-2.5 py-2 text-left text-xs transition-colors hover:bg-[var(--ui-hover)]"
+                        >
+                          <FileText
+                            className={`h-3.5 w-3.5 shrink-0 ${
+                              event.driveLink.completed
+                                ? 'text-[var(--ui-ok)]'
+                                : 'text-[var(--ui-primary)]'
+                            }`}
+                          />
+                          <span className="min-w-0 flex-1 truncate text-[var(--ui-fg)]">
+                            {event.driveLink.completed ? 'Drive 문서 완료' : 'Drive 문서 연동'} ·{' '}
+                            {event.driveLink.fileName}
+                          </span>
+                          {event.timestamp ? (
+                            <span className="tabular shrink-0 text-[11px] text-[var(--ui-muted)]">
+                              {formatShortTime(event.timestamp)}
+                            </span>
+                          ) : null}
+                        </a>
+                      </li>
+                    );
+                  })}
+                </ul>
+                {timeline.length > 8 ? (
                   <button
                     type="button"
-                    onClick={() => onJumpToIssueCommits(selectedDetail.number)}
-                    className="w-full px-2.5 py-1.5 text-center text-[11.5px] font-medium text-[var(--ui-primary)] hover:bg-[var(--ui-hover)] cursor-pointer"
+                    onClick={() => setShowAllTimeline((prev) => !prev)}
+                    className="w-full border-t border-[var(--ui-border)] px-2.5 py-1.5 text-center text-[11.5px] font-medium text-[var(--ui-primary)] hover:bg-[var(--ui-hover)] cursor-pointer"
                   >
-                    전체 {linkedCommits.length}개 커밋 Graph에서 보기
+                    {showAllTimeline ? '접기' : `전체 ${timeline.length}개 항목 보기`}
                   </button>
                 ) : null}
               </div>
-            ) : (
+            ) : !hasAnyLink ? (
               <div className="text-xs text-[var(--ui-muted)]">
-                이 이슈(#{selectedDetail.number})가 언급된 로컬 커밋이 아직 없습니다.
+                이 이슈(#{selectedDetail.number})에 연결된 브랜치·커밋·문서가 아직 없습니다.
               </div>
-            )}
+            ) : null}
           </div>
 
           {/* Comments */}
@@ -770,6 +997,7 @@ export function IssuesTab({
                                 isBranchIssue={branchIssueNumber === issue.number}
                                 gitBranch={gitBranch}
                                 link={gitLinks?.issues?.[String(issue.number)] ?? null}
+                                driveLink={gitLinks?.driveLinks?.[String(issue.number)] ?? null}
                                 showReleaseBadge={false}
                                 onSelectIssue={(num) => onSelectIssue(num)}
                                 onJumpToIssueCommits={onJumpToIssueCommits}
@@ -831,6 +1059,7 @@ export function IssuesTab({
                                 isBranchIssue={branchIssueNumber === issue.number}
                                 gitBranch={gitBranch}
                                 link={gitLinks?.issues?.[String(issue.number)] ?? null}
+                                driveLink={gitLinks?.driveLinks?.[String(issue.number)] ?? null}
                                 showReleaseBadge={false}
                                 onSelectIssue={(num) => onSelectIssue(num)}
                                 onJumpToIssueCommits={onJumpToIssueCommits}
@@ -904,6 +1133,7 @@ export function IssuesTab({
                                   isBranchIssue={branchIssueNumber === issue.number}
                                   gitBranch={gitBranch}
                                   link={gitLinks?.issues?.[String(issue.number)] ?? null}
+                                  driveLink={gitLinks?.driveLinks?.[String(issue.number)] ?? null}
                                   showReleaseBadge={false}
                                   onSelectIssue={(num) => onSelectIssue(num)}
                                   onJumpToIssueCommits={onJumpToIssueCommits}
@@ -955,6 +1185,7 @@ export function IssuesTab({
                               isBranchIssue={branchIssueNumber === issue.number}
                               gitBranch={gitBranch}
                               link={null}
+                              driveLink={gitLinks?.driveLinks?.[String(issue.number)] ?? null}
                               showReleaseBadge={false}
                               onSelectIssue={(num) => onSelectIssue(num)}
                               onJumpToIssueCommits={onJumpToIssueCommits}
@@ -982,6 +1213,7 @@ export function IssuesTab({
                     isBranchIssue={branchIssueNumber === issue.number}
                     gitBranch={gitBranch}
                     link={gitLinks?.issues?.[String(issue.number)] ?? null}
+                    driveLink={gitLinks?.driveLinks?.[String(issue.number)] ?? null}
                     showReleaseBadge={true}
                     onSelectIssue={(num) => onSelectIssue(num)}
                     onJumpToIssueCommits={onJumpToIssueCommits}

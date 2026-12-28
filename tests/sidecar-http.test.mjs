@@ -15,6 +15,7 @@ import { join } from 'node:path';
 import { afterEach, beforeEach, describe, it } from 'node:test';
 import { createSidecarServer } from '../sidecars/workspace-hub/server.mjs';
 import { createGitClient } from '../src/git.mjs';
+import { setIssueDriveLink } from '../src/issue-drive-links.mjs';
 import { recordHookSessionEvent } from '../src/session-tracker.mjs';
 
 describe('sidecar HTTP + SSE server', () => {
@@ -3025,5 +3026,59 @@ describe('sidecar HTTP + SSE server', () => {
       rmSync(perfRepoDir, { recursive: true, force: true });
       rmSync(outsideDir, { recursive: true, force: true });
     }
+  });
+
+  it('merges fresh driveLinks in /api/issues/git-links and validates branch param in /api/git/graph', async () => {
+    const base = `http://127.0.0.1:${port}`;
+    const headers = { 'X-Sidecar-Token': token };
+
+    setIssueDriveLink(
+      {
+        repo: 'owner/demo',
+        issueNumber: 1,
+        fileId: 'drive-file-123',
+        fileName: '설계문서.md',
+      },
+      { dataDir },
+    );
+
+    const linksRes = await fetch(
+      `${base}/api/issues/git-links?repoPath=${encodeURIComponent(repoDir)}`,
+      { headers },
+    );
+    assert.equal(linksRes.status, 200);
+    const linksJson = await linksRes.json();
+    assert.equal(linksJson.driveLinks?.['1']?.fileId, 'drive-file-123');
+    assert.equal(linksJson.driveLinks?.['1']?.fileName, '설계문서.md');
+    assert.equal(linksJson.driveLinks?.['1']?.completed, false);
+    assert.equal(
+      linksJson.driveLinks?.['1']?.driveUrl,
+      'https://drive.google.com/open?id=drive-file-123',
+    );
+
+    // Updating drive link appears even on cached git-links hit
+    setIssueDriveLink(
+      {
+        repo: 'owner/demo',
+        issueNumber: 1,
+        fileId: 'drive-file-123',
+        fileName: '[완료]_설계문서.md',
+      },
+      { dataDir },
+    );
+    const cachedLinksJson = await (
+      await fetch(`${base}/api/issues/git-links?repoPath=${encodeURIComponent(repoDir)}`, {
+        headers,
+      })
+    ).json();
+    assert.equal(cachedLinksJson.cached, true);
+    assert.equal(cachedLinksJson.driveLinks?.['1']?.completed, true);
+
+    const badBranchRes = await fetch(
+      `${base}/api/git/graph?repoPath=${encodeURIComponent(repoDir)}&branch=--all`,
+      { headers },
+    );
+    assert.equal(badBranchRes.status, 400);
+    assert.deepEqual(await badBranchRes.json(), { error: 'Invalid branch' });
   });
 });

@@ -106,11 +106,65 @@ export interface ReleaseTagInfo {
   commitCount: number;
 }
 
+export interface IssueBranchLink {
+  name: string;
+  scope: 'local' | 'remote';
+  sha: string;
+  shortSha: string;
+  isHead: boolean;
+  upstream: string | null;
+  ahead: number;
+  behind: number;
+  gone: boolean;
+  committerDate: string;
+}
+
+export interface IssueDriveLinkInfo {
+  fileId: string;
+  fileName: string;
+  completed: boolean;
+  completedAt: string | null;
+  updatedAt: string | null;
+  driveUrl: string;
+}
+
+export type IssueTimelineEvent =
+  | {
+      kind: 'commit';
+      id: string;
+      timestamp: string;
+      sha: string;
+      shortSha: string;
+      subject: string;
+      tag: string | null;
+      branches: IssueBranchLink[];
+    }
+  | {
+      kind: 'branch';
+      id: string;
+      timestamp: string;
+      branch: IssueBranchLink;
+    }
+  | {
+      kind: 'release';
+      id: string;
+      timestamp: string;
+      tagName: string;
+      prevTag: string | null;
+    }
+  | {
+      kind: 'drive';
+      id: string;
+      timestamp: string;
+      driveLink: IssueDriveLinkInfo;
+    };
+
 export interface IssueGitLink {
   commitShas: string[];
   tags: string[];
   releaseTag: string | null;
   hasUnreleasedCommits: boolean;
+  branches?: IssueBranchLink[];
 }
 
 export interface IndexedCommit extends GitGraphCommit {
@@ -126,6 +180,7 @@ export interface IssueGitLinksResponse {
   unreleasedCommitCount: number;
   issues: Record<string, IssueGitLink>;
   commitsBySha: Record<string, IndexedCommit>;
+  driveLinks?: Record<string, IssueDriveLinkInfo>;
   cached?: boolean;
 }
 
@@ -142,6 +197,13 @@ export type GitGraphFilter =
       tagName: string;
       prevTag?: string | null;
       isUnreleased?: boolean;
+      commits: GitGraphCommit[];
+      loading?: boolean;
+    }
+  | {
+      kind: 'branch';
+      branchName: string;
+      issueNumber?: number;
       commits: GitGraphCommit[];
       loading?: boolean;
     };

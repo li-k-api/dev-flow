@@ -172,6 +172,43 @@ export function useGitGraph(showToast: Notify) {
     [showToast],
   );
 
+  /** Show the commits reachable from a single branch, loading them from the server. */
+  const showBranchCommits = useCallback(
+    async (
+      targetRepo: string,
+      branchName: string,
+      issueNumber: number | undefined,
+      isStillTarget: () => boolean,
+    ) => {
+      const reqId = ++filterReqIdRef.current;
+      setFilter({ kind: 'branch', branchName, issueNumber, commits: [], loading: true });
+      try {
+        const qs = new URLSearchParams({
+          repoPath: targetRepo,
+          branch: branchName,
+          limit: '100',
+        });
+        const data = await apiFetch<GitGraphResponse>(`/api/git/graph?${qs.toString()}`);
+        if (reqId !== filterReqIdRef.current || !isStillTarget()) return;
+        setFilter({
+          kind: 'branch',
+          branchName,
+          issueNumber,
+          commits: data.commits || [],
+          loading: false,
+        });
+      } catch (err) {
+        if (reqId !== filterReqIdRef.current) return;
+        showToast(
+          `브랜치 커밋 조회 실패: ${err instanceof Error ? err.message : String(err)}`,
+          true,
+        );
+        setFilter((prev) => (prev?.kind === 'branch' ? { ...prev, loading: false } : prev));
+      }
+    },
+    [showToast],
+  );
+
   /** Back from a filter to the full graph; loads it if it isn't this repo's yet. */
   const clearFilter = useCallback(
     (targetRepo: string | null, isGitRepo: boolean, hasGraph: boolean) => {
@@ -201,6 +238,7 @@ export function useGitGraph(showToast: Notify) {
     markNotGitRepo,
     showIssueCommits,
     showTagCommits,
+    showBranchCommits,
     clearFilter,
   };
 }

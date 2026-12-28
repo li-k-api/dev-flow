@@ -1,3 +1,4 @@
+import { listIssueDriveLinks } from '../../../../src/issue-drive-links.mjs';
 import { extractIssueNumberFromBranch } from '../../../../src/issue-links.mjs';
 import { readBodyJson, sendJson } from '../http.mjs';
 
@@ -7,6 +8,7 @@ const ISSUE_DETAIL_FRESH_TTL_MS = 60_000;
 
 export function registerIssuesRoutes(router, ctx) {
   const {
+    dataDir,
     now,
     git,
     github,
@@ -21,6 +23,27 @@ export function registerIssuesRoutes(router, ctx) {
     triggerBackgroundIssuesRefresh,
     fetchIssueDetailDeduplicated,
   } = ctx;
+
+  function loadDriveLinksMap(remoteSlug) {
+    if (!remoteSlug) return {};
+    try {
+      const entries = listIssueDriveLinks({ repo: remoteSlug, dataDir });
+      const map = {};
+      for (const entry of entries) {
+        map[String(entry.issueNumber)] = {
+          fileId: entry.fileId,
+          fileName: entry.fileName,
+          completed: Boolean(entry.completed),
+          completedAt: entry.completedAt ?? null,
+          updatedAt: entry.updatedAt ?? null,
+          driveUrl: `https://drive.google.com/open?id=${encodeURIComponent(entry.fileId)}`,
+        };
+      }
+      return map;
+    } catch {
+      return {};
+    }
+  }
 
   // GitHub Issues API
   router.add('GET', '/api/issues/git-links', async ({ res, url }) => {
@@ -37,13 +60,15 @@ export function registerIssuesRoutes(router, ctx) {
         unreleasedCommitCount: 0,
         issues: {},
         commitsBySha: {},
+        driveLinks: {},
       });
       return;
     }
     const force = url.searchParams.get('force') === '1';
     const cacheKey = `${gitInfo.repoPath}::${gitInfo.headSha || ''}`;
+    const driveLinks = loadDriveLinksMap(gitInfo.remoteSlug);
     if (!force && issueGitLinksCache.has(cacheKey)) {
-      sendJson(res, 200, { ...issueGitLinksCache.get(cacheKey), cached: true });
+      sendJson(res, 200, { ...issueGitLinksCache.get(cacheKey), driveLinks, cached: true });
       return;
     }
     const index =
@@ -61,7 +86,7 @@ export function registerIssuesRoutes(router, ctx) {
       if (oldestKey !== undefined) issueGitLinksCache.delete(oldestKey);
     }
     issueGitLinksCache.set(cacheKey, payload);
-    sendJson(res, 200, { ...payload, cached: false });
+    sendJson(res, 200, { ...payload, driveLinks, cached: false });
     return;
   });
 

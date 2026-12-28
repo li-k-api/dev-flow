@@ -216,13 +216,15 @@ export function GitGraphTab({
   }, [graphFilter, loadCommitDetail]);
 
   const commits = graphFilter ? graphFilter.commits : graph?.commits || [];
-  // Each view (whole graph, an issue's commits, a tag's commits) keeps its own position,
+  // Each view (whole graph, an issue's commits, a tag's commits, a branch's commits) keeps its own position,
   // so clearing a filter goes back to where the full graph was.
   const filterKey = !graphFilter
     ? 'all'
     : graphFilter.kind === 'issue'
       ? `issue:${graphFilter.issueNumber}`
-      : `tag:${graphFilter.isUnreleased ? '' : graphFilter.tagName}`;
+      : graphFilter.kind === 'branch'
+        ? `branch:${graphFilter.branchName}`
+        : `tag:${graphFilter.isUnreleased ? '' : graphFilter.tagName}`;
   const graphScroll = useScrollMemory(`graph:${repoPath ?? ''}:${scope}:${filterKey}`, isActive);
   const filteredCommits = useMemo(() => {
     const q = searchQuery.trim().toLowerCase();
@@ -290,7 +292,9 @@ export function GitGraphTab({
 
   const dirtyCount = graph?.dirtyCount ?? 0;
   const centerY = GRAPH_ROW_HEIGHT / 2;
-  const isTagFilterLoading = Boolean(graphFilter?.kind === 'tag' && graphFilter.loading);
+  const isFilterLoading = Boolean(
+    (graphFilter?.kind === 'tag' || graphFilter?.kind === 'branch') && graphFilter.loading,
+  );
 
   return (
     <div
@@ -319,13 +323,30 @@ export function GitGraphTab({
                       · 커밋 {graphFilter.commits.length}개
                     </span>
                   </>
+                ) : graphFilter.kind === 'branch' ? (
+                  <>
+                    <GitBranch className="h-3.5 w-3.5 shrink-0 text-[var(--ui-primary)]" />
+                    <span className="font-mono-code truncate font-semibold text-[var(--ui-fg)]">
+                      {graphFilter.branchName}
+                    </span>
+                    {isFilterLoading ? (
+                      <span className="inline-flex items-center gap-1 text-[11px] text-[var(--ui-muted)]">
+                        <Loader2 className="h-3 w-3 animate-spin" />
+                        불러오는 중…
+                      </span>
+                    ) : (
+                      <span className="tabular shrink-0 text-[11px] text-[var(--ui-muted)]">
+                        · 커밋 {graphFilter.commits.length}개
+                      </span>
+                    )}
+                  </>
                 ) : (
                   <>
                     <Tag className="h-3.5 w-3.5 shrink-0 text-[var(--ui-warn)]" />
                     <span className="font-mono-code truncate font-semibold text-[var(--ui-fg)]">
                       {graphFilter.isUnreleased ? '미배포' : graphFilter.tagName}
                     </span>
-                    {isTagFilterLoading ? (
+                    {isFilterLoading ? (
                       <span className="inline-flex items-center gap-1 text-[11px] text-[var(--ui-muted)]">
                         <Loader2 className="h-3 w-3 animate-spin" />
                         불러오는 중…
@@ -339,10 +360,12 @@ export function GitGraphTab({
                 )}
               </div>
               <div className="flex shrink-0 items-center gap-1.5">
-                {graphFilter.kind === 'issue' && canJumpToIssue ? (
+                {(graphFilter.kind === 'issue' || graphFilter.kind === 'branch') &&
+                graphFilter.issueNumber !== undefined &&
+                canJumpToIssue ? (
                   <button
                     type="button"
-                    onClick={() => onJumpToIssue(graphFilter.issueNumber)}
+                    onClick={() => onJumpToIssue(graphFilter.issueNumber!)}
                     className="inline-flex items-center gap-0.5 rounded px-1.5 py-0.5 text-[11px] font-medium text-[var(--ui-primary)] hover:bg-[var(--ui-card)] cursor-pointer"
                   >
                     이슈 보기
@@ -414,7 +437,7 @@ export function GitGraphTab({
         </div>
 
         {/* Commit List */}
-        {isTagFilterLoading || (!graphFilter && !graph && loading) ? (
+        {isFilterLoading || (!graphFilter && !graph && loading) ? (
           <div className="p-5 text-center text-xs text-[var(--ui-muted)]">
             커밋 그래프를 불러오는 중…
           </div>

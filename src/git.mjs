@@ -7,7 +7,7 @@ import { buildIssueGitIndex } from './issue-links.mjs';
 
 const execFileAsync = promisify(execFile);
 const COMMIT_SHA_RE = /^[0-9a-f]{4,40}$/i;
-const SAFE_GIT_REF_RE = /^(?!-)(?!.*\.\.)[A-Za-z0-9._/@+-]{1,128}$/;
+const SAFE_GIT_REF_RE = /^(?!-)(?!.*\.\.)[A-Za-z0-9._/@+#-]{1,128}$/;
 const NO_COMMITS_ERR_RE =
   /does not have any commits yet|bad default revision|unknown revision|ambiguous argument 'HEAD'/i;
 const NOT_FOUND_ERR_RE = /unknown revision|bad object|ambiguous argument/i;
@@ -68,6 +68,20 @@ function validateGitRef(ref, label) {
   if (typeof ref !== 'string' || !SAFE_GIT_REF_RE.test(ref)) {
     throw Object.assign(new Error(`Invalid ${label}`), { status: 400 });
   }
+}
+
+function parseUpstreamTrack(raw) {
+  if (typeof raw !== 'string' || !raw.trim()) {
+    return { ahead: 0, behind: 0, gone: false };
+  }
+  const gone = /\bgone\b/i.test(raw);
+  const aheadMatch = raw.match(/\bahead\s+(\d+)\b/i);
+  const behindMatch = raw.match(/\bbehind\s+(\d+)\b/i);
+  return {
+    ahead: aheadMatch ? Number(aheadMatch[1]) : 0,
+    behind: behindMatch ? Number(behindMatch[1]) : 0,
+    gone,
+  };
 }
 
 function parseGitDecorations(decorationsRaw) {
@@ -247,7 +261,7 @@ export function createGitClient(runner = defaultGitRunner) {
    */
   async function getGitGraph(
     repoPath,
-    { limit = 30, scope = 'all', tag = null, prevTag = null, fromTag = null } = {},
+    { limit = 30, scope = 'all', tag = null, prevTag = null, fromTag = null, branch = null } = {},
   ) {
     const safeLimit = normalizeGraphLimit(limit);
     let targetRefs = [scope === 'all' ? '--all' : 'HEAD'];
@@ -283,6 +297,10 @@ export function createGitClient(runner = defaultGitRunner) {
             .filter(Boolean)
         : [];
       targetRefs = releaseRefs.length > 0 ? [...releaseRefs, `^${fromTag}`] : [`${fromTag}..HEAD`];
+      isCustomRange = true;
+    } else if (branch) {
+      validateGitRef(branch, 'branch');
+      targetRefs = [branch];
       isCustomRange = true;
     }
 
@@ -341,7 +359,7 @@ export function createGitClient(runner = defaultGitRunner) {
     const num = Number(maxCommits);
     const safeMax = Number.isFinite(num) && num > 0 ? Math.min(Math.trunc(num), 2000) : 1000;
 
-    const [tagsRaw, logRaw, headSha] = await Promise.all([
+    const [tagsRaw, logRaw, headSha, branchesRaw] = await Promise.all([
       runGitRaw(repoPath, [
         'for-each-ref',
         '--sort=-v:refname',
@@ -368,6 +386,13 @@ export function createGitClient(runner = defaultGitRunner) {
         throw err;
       }),
       runGitOrNull(repoPath, ['rev-parse', 'HEAD']),
+      runGitRaw(repoPath, [
+        'for-each-ref',
+        '--sort=-committerdate',
+        '--format=%(refname)%1f%(refname:short)%1f%(objectname)%1f%(HEAD)%1f%(upstream:short)%1f%(upstream:track)%1f%(committerdate:iso-strict)',
+        'refs/heads',
+        'refs/remotes',
+      ]).catch(() => ''),
     ]);
 
     if (!logRaw?.trim()) {
@@ -388,6 +413,33 @@ export function createGitClient(runner = defaultGitRunner) {
       });
     }
 
+    const branches = [];
+    for (const rawLine of (branchesRaw || '').split(/\r?\n/)) {
+      const line = rawLine.trim();
+      if (!line) continue;
+      const [
+        fullRef = '',
+        shortRef = '',
+        sha = '',
+        headMark = '',
+        upstreamShort = '',
+        trackRaw = '',
+        committerDate = '',
+      ] = line.split('\x1f');
+      if (!fullRef || !shortRef || fullRef.endsWith('/HEAD')) continue;
+      const scope = fullRef.startsWith('refs/remotes/') ? 'remote' : 'local';
+      branches.push({
+        name: shortRef,
+        scope,
+        sha,
+        shortSha: sha ? sha.slice(0, 7) : '',
+        isHead: headMark === '*',
+        upstream: upstreamShort || null,
+        ...parseUpstreamTrack(trackRaw),
+        committerDate,
+      });
+    }
+
     const commits = [];
     for (const record of logRaw.split('\x1e').filter(Boolean)) {
       const cleanRecord = record.replace(/[\r\n]+$/, '');
@@ -399,7 +451,7 @@ export function createGitClient(runner = defaultGitRunner) {
       commits.push({ ...base, body });
     }
 
-    return buildIssueGitIndex({ commits, tags, headSha });
+    return buildIssueGitIndex({ commits, tags, branches, headSha });
   }
 
   /**

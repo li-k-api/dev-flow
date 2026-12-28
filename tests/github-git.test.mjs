@@ -1228,4 +1228,56 @@ describe('git & github adapters', () => {
       rmSync(repoDir, { recursive: true, force: true });
     }
   });
+
+  it('collects linked local branches in getIssueGitIndex and filters getGitGraph by branch', async () => {
+    const repoDir = realpathSync(mkdtempSync(join(tmpdir(), 'git-issue-branches-')));
+    const run = (args) =>
+      execFileSync('git', args, {
+        cwd: repoDir,
+        encoding: 'utf-8',
+        env: {
+          ...process.env,
+          GIT_AUTHOR_NAME: 'Tester',
+          GIT_AUTHOR_EMAIL: 'tester@example.com',
+          GIT_COMMITTER_NAME: 'Tester',
+          GIT_COMMITTER_EMAIL: 'tester@example.com',
+        },
+      }).trim();
+
+    try {
+      run(['init', '-b', 'main']);
+      writeFileSync(join(repoDir, 'a.txt'), 'init\n');
+      run(['add', '.']);
+      run(['commit', '-m', 'chore: init']);
+
+      run(['checkout', '-b', 'feat/#9-timeline']);
+      writeFileSync(join(repoDir, 'b.txt'), 'timeline\n');
+      run(['add', '.']);
+      run(['commit', '-m', 'feat: add timeline (#9)']);
+
+      // Branch pointing at main's tip commit still links to #15 via branches[]
+      run(['checkout', 'main']);
+      run(['branch', 'feat/#15-empty']);
+
+      const git = createGitClient();
+      const index = await git.getIssueGitIndex(repoDir);
+      assert.equal(index.issues['9']?.branches?.length, 1);
+      assert.equal(index.issues['9'].branches[0].name, 'feat/#9-timeline');
+      assert.equal(index.issues['9'].branches[0].scope, 'local');
+      assert.equal(index.issues['15']?.branches?.length, 1);
+      assert.equal(index.issues['15'].branches[0].name, 'feat/#15-empty');
+      assert.equal(index.issues['15'].commitShas.length, 1);
+
+      const branchGraph = await git.getGitGraph(repoDir, { branch: 'feat/#9-timeline', limit: 10 });
+      assert.equal(branchGraph.commits.length, 2);
+      assert.equal(branchGraph.commits[0].subject, 'feat: add timeline (#9)');
+
+      await assert.rejects(
+        () => git.getGitGraph(repoDir, { branch: '--all' }),
+        (err) => err.status === 400,
+      );
+    } finally {
+      rmSync(repoDir, { recursive: true, force: true });
+    }
+  });
 });
