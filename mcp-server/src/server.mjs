@@ -12,6 +12,7 @@ import { StdioServerTransport } from '@modelcontextprotocol/sdk/server/stdio.js'
 import { z } from 'zod';
 import { createSidecarServer } from '../../sidecars/workspace-hub/server.mjs';
 import { extractIssueNumberFromBranch } from '../../src/issue-links.mjs';
+import { findMemosForIssue } from '../../src/memo-links.mjs';
 import { resolveDataDir } from '../../src/paths.mjs';
 
 const APP_URI = 'ui://devflow/workbench.html';
@@ -465,6 +466,8 @@ async function main() {
         : null;
       const notes = rawNotes.map((n) => {
         const base = { id: n.id, title: n.title, updatedAt: n.updatedAt };
+        if (n.pinned === true) base.pinned = true;
+        if (n.links && typeof n.links === 'object') base.links = n.links;
         if (includeMemoContent || (matchedNote !== null && n.id === matchedNote.id)) {
           return { ...base, content: typeof n.content === 'string' ? n.content : '' };
         }
@@ -478,6 +481,24 @@ async function main() {
         activeMemoId,
         memos: notes,
       };
+      if (branchIssueNumber !== null) {
+        const linked = findMemosForIssue(rawNotes, {
+          repoPath: git?.repoPath,
+          remoteSlug: git?.remoteSlug,
+          issueNumber: branchIssueNumber,
+        });
+        if (linked.length > 0) {
+          payload.branchLinkedMemos = linked.map((n) => {
+            const entry = { id: n.id, title: n.title, updatedAt: n.updatedAt };
+            if (n.pinned === true) entry.pinned = true;
+            if (n.links && typeof n.links === 'object') entry.links = n.links;
+            if (includeMemoContent) {
+              entry.content = typeof n.content === 'string' ? n.content : '';
+            }
+            return entry;
+          });
+        }
+      }
       if (requestedMemoKey) {
         payload.memo = matchedNote
           ? {
@@ -485,6 +506,10 @@ async function main() {
               title: matchedNote.title,
               content: typeof matchedNote.content === 'string' ? matchedNote.content : '',
               updatedAt: matchedNote.updatedAt,
+              ...(matchedNote.pinned === true ? { pinned: true } : {}),
+              ...(matchedNote.links && typeof matchedNote.links === 'object'
+                ? { links: matchedNote.links }
+                : {}),
             }
           : null;
       }

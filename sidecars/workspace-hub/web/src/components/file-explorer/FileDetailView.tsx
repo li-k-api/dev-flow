@@ -10,9 +10,12 @@ import {
   Loader2,
   Maximize2,
   Pencil,
+  Pin,
+  Plus,
   RefreshCw,
   Save,
   Search,
+  StickyNote,
   X,
   ZoomIn,
   ZoomOut,
@@ -45,11 +48,13 @@ import {
   getUrlToken,
   uploadCapture,
 } from '@/lib/sidecar';
+import { useDismiss } from '@/lib/use-dismiss';
 import { formatShortTime } from '@/lib/utils';
 import type {
   FileContentResponse,
   FileSaveResponse,
   GitBlameResponse,
+  MemoNote,
   PickedElementEntry,
   PickedHtmlComponent,
 } from '@/types';
@@ -98,6 +103,12 @@ interface FileDetailViewProps {
   mcpMode: boolean;
   defaultDeliveryMode?: PromptDeliveryMode;
   canJumpToIssue?: boolean;
+  linkedMemos?: MemoNote[];
+  allMemos?: MemoNote[];
+  onOpenMemo?: (memoId: string) => void;
+  onCreateLinkedMemo?: (filePath: string) => void;
+  onLinkExistingMemo?: (memoId: string, filePath: string) => void;
+  onUnlinkMemo?: (memoId: string, filePath: string) => void;
   onJumpToIssue?: (issueNumber: number, targetSubRepoPath?: string | null) => void;
   onJumpToCommit?: (sha: string, targetSubRepoPath?: string | null) => void;
   onBack: () => void;
@@ -116,6 +127,12 @@ export function FileDetailView({
   mcpMode,
   defaultDeliveryMode = 'chat',
   canJumpToIssue = false,
+  linkedMemos = [],
+  allMemos = [],
+  onOpenMemo,
+  onCreateLinkedMemo,
+  onLinkExistingMemo,
+  onUnlinkMemo,
   onJumpToIssue,
   onJumpToCommit,
   onBack,
@@ -161,6 +178,9 @@ export function FileDetailView({
   const [saving, setSaving] = useState(false);
   const [conflict, setConflict] = useState(false);
   const [pendingLeave, setPendingLeave] = useState<LeaveAction | null>(null);
+  const [memoMenuOpen, setMemoMenuOpen] = useState(false);
+  const memoMenuRef = useRef<HTMLDivElement | null>(null);
+  useDismiss(memoMenuOpen, memoMenuRef, () => setMemoMenuOpen(false));
 
   // Document find state (detail view)
   const [findOpen, setFindOpen] = useState(false);
@@ -1112,6 +1132,79 @@ export function FileDetailView({
                 )}
               </Button>
             ) : null}
+            {onCreateLinkedMemo && fileContent && !fileContent.deleted ? (
+              <div ref={memoMenuRef} className="relative">
+                <Button
+                  type="button"
+                  variant={linkedMemos.length > 0 || memoMenuOpen ? 'secondary' : 'ghost'}
+                  size="sm"
+                  aria-expanded={memoMenuOpen}
+                  title="이 파일과 연결된 메모 관리"
+                  onClick={() => setMemoMenuOpen((prev) => !prev)}
+                  className="h-7 gap-1 px-2 text-[11.5px]"
+                >
+                  <StickyNote className="h-3.5 w-3.5 text-[var(--ui-warn)]" />
+                  메모
+                  {linkedMemos.length > 0 ? (
+                    <span className="font-mono-code tabular text-[10.5px] text-[var(--ui-primary)]">
+                      {linkedMemos.length}
+                    </span>
+                  ) : null}
+                </Button>
+                {memoMenuOpen ? (
+                  <div
+                    role="dialog"
+                    aria-label="파일 메모 연결"
+                    className="absolute right-0 top-full z-40 mt-1 w-60 rounded-lg border border-[var(--ui-border-strong)] bg-[var(--ui-card)] p-2 text-xs shadow-lg space-y-1.5"
+                  >
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setMemoMenuOpen(false);
+                        onCreateLinkedMemo(selectedPath);
+                      }}
+                      className="flex w-full items-center gap-1.5 rounded border border-[color-mix(in_srgb,var(--ui-primary)_35%,transparent)] bg-[var(--ui-accent-soft)] px-2 py-1.5 text-left text-[11.5px] font-medium text-[var(--ui-primary)] hover:brightness-105 cursor-pointer"
+                    >
+                      <Plus className="h-3.5 w-3.5 shrink-0" />이 파일로 새 메모 작성
+                    </button>
+                    {onLinkExistingMemo && allMemos.length > 0 ? (
+                      <div className="max-h-40 space-y-0.5 overflow-y-auto border-t border-[var(--ui-border)] pt-1.5">
+                        <div className="px-1 text-[10.5px] font-medium text-[var(--ui-muted)]">
+                          기존 메모 연결
+                        </div>
+                        {allMemos.map((m) => {
+                          const alreadyLinked = linkedMemos.some((lm) => lm.id === m.id);
+                          return (
+                            <button
+                              key={m.id}
+                              type="button"
+                              disabled={alreadyLinked}
+                              onClick={() => {
+                                setMemoMenuOpen(false);
+                                onLinkExistingMemo(m.id, selectedPath);
+                              }}
+                              className="flex w-full items-center gap-1.5 rounded px-2 py-1 text-left text-[11.5px] hover:bg-[var(--ui-hover)] disabled:opacity-50 cursor-pointer disabled:cursor-default"
+                            >
+                              {m.pinned ? (
+                                <Pin className="h-3 w-3 shrink-0 text-[var(--ui-primary)]" />
+                              ) : (
+                                <StickyNote className="h-3 w-3 shrink-0 text-[var(--ui-muted)]" />
+                              )}
+                              <span className="truncate flex-1">{m.title}</span>
+                              {alreadyLinked ? (
+                                <span className="shrink-0 text-[10px] text-[var(--ui-primary)]">
+                                  연결됨
+                                </span>
+                              ) : null}
+                            </button>
+                          );
+                        })}
+                      </div>
+                    ) : null}
+                  </div>
+                ) : null}
+              </div>
+            ) : null}
             {mcpMode && fileContent && !fileContent.deleted ? (
               <Button
                 type="button"
@@ -1295,6 +1388,42 @@ export function FileDetailView({
           ) : null}
         </div>
       </div>
+
+      {linkedMemos.length > 0 ? (
+        <div className="flex shrink-0 flex-wrap items-center gap-1 border-b border-[var(--ui-border)] bg-[var(--ui-subtle)] px-3.5 py-1.5 text-[11px]">
+          <span className="mr-1 inline-flex items-center gap-1 text-[var(--ui-muted)]">
+            <StickyNote className="h-3 w-3 text-[var(--ui-warn)]" />
+            연결된 메모
+          </span>
+          {linkedMemos.map((m) => (
+            <span
+              key={m.id}
+              className="inline-flex max-w-[200px] items-center gap-1 rounded border border-[var(--ui-border-strong)] bg-[var(--ui-card)] pl-1.5 pr-0.5 py-[1px]"
+            >
+              <button
+                type="button"
+                onClick={() => onOpenMemo?.(m.id)}
+                className="inline-flex min-w-0 items-center gap-1 text-[var(--ui-fg)] hover:text-[var(--ui-primary)] cursor-pointer"
+              >
+                {m.pinned ? (
+                  <Pin className="h-2.5 w-2.5 shrink-0 text-[var(--ui-primary)]" />
+                ) : null}
+                <span className="truncate">{m.title}</span>
+              </button>
+              {onUnlinkMemo ? (
+                <button
+                  type="button"
+                  aria-label={`${m.title} 메모 연결 해제`}
+                  onClick={() => onUnlinkMemo(m.id, selectedPath)}
+                  className="rounded p-0.5 text-[var(--ui-muted)] hover:bg-[var(--ui-hover)] hover:text-[var(--ui-bad)] cursor-pointer"
+                >
+                  <X className="h-2.5 w-2.5" />
+                </button>
+              ) : null}
+            </span>
+          ))}
+        </div>
+      ) : null}
 
       {pendingLeave ? (
         <div

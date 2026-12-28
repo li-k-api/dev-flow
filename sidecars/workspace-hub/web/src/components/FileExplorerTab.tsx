@@ -42,6 +42,7 @@ import type {
   FileSearchResponse,
   FileSearchResult,
   FileTreeResponse,
+  MemoNote,
 } from '@/types';
 import { buildDiffActionAttachment } from '../../../../../src/chat-context.mjs';
 import { buildCommitDraftPrompt, buildDiffReviewPrompt } from '../../../../../src/diff-bundle.mjs';
@@ -50,6 +51,7 @@ import {
   partitionSearchResults,
   summarizeChangedFiles,
 } from '../../../../../src/file-changes.mjs';
+import { findMemosForFile } from '../../../../../src/memo-links.mjs';
 import { FileCompareView } from './file-explorer/FileCompareView';
 import {
   type ContextMenuState,
@@ -85,6 +87,12 @@ interface FileExplorerTabProps {
   onChangeScope: (next: ChangeScope) => void;
   onToggleHideTests: () => void;
   onChangeAiDeliveryMode: (next: PromptDeliveryMode) => void;
+  memos?: MemoNote[];
+  onActiveFileChange?: (relPath: string | null) => void;
+  onOpenMemo?: (memoId: string) => void;
+  onCreateMemoForFile?: (filePath: string) => void;
+  onLinkExistingMemoToFile?: (memoId: string, filePath: string) => void;
+  onUnlinkMemoFromFile?: (memoId: string, filePath: string) => void;
   onFileOpened?: (path: string) => void;
   onJumpToIssue?: (issueNumber: number, targetSubRepoPath?: string | null) => void;
   onJumpToCommit?: (sha: string, targetSubRepoPath?: string | null) => void;
@@ -141,6 +149,12 @@ export function FileExplorerTab({
   onChangeScope,
   onToggleHideTests,
   onChangeAiDeliveryMode,
+  memos = [],
+  onActiveFileChange,
+  onOpenMemo,
+  onCreateMemoForFile,
+  onLinkExistingMemoToFile,
+  onUnlinkMemoFromFile,
   onFileOpened,
   onJumpToIssue,
   onJumpToCommit,
@@ -662,6 +676,16 @@ export function FileExplorerTab({
     [repoPath, onRefreshTree, onNotify, openFile, revealDirInTree],
   );
 
+  // Track currently open file path for MemoTab quick-link suggestions
+  useEffect(() => {
+    onActiveFileChange?.(openFileState?.kind === 'file' ? openFileState.path : null);
+  }, [openFileState, onActiveFileChange]);
+
+  const activeFileLinkedMemos = useMemo(() => {
+    if (!repoPath || openFileState?.kind !== 'file') return [];
+    return findMemosForFile(memos, { repoPath, filePath: openFileState.path });
+  }, [memos, repoPath, openFileState]);
+
   if (!repoPath) {
     return (
       <div className="p-4">
@@ -694,6 +718,12 @@ export function FileExplorerTab({
       mcpMode={mcpMode}
       defaultDeliveryMode={aiDeliveryMode}
       canJumpToIssue={canJumpToIssue}
+      linkedMemos={activeFileLinkedMemos}
+      allMemos={memos}
+      onOpenMemo={onOpenMemo}
+      onCreateLinkedMemo={onCreateMemoForFile}
+      onLinkExistingMemo={onLinkExistingMemoToFile}
+      onUnlinkMemo={onUnlinkMemoFromFile}
       onJumpToIssue={onJumpToIssue}
       onJumpToCommit={onJumpToCommit}
       onBack={() => setOpenFileState(null)}
@@ -1322,6 +1352,7 @@ export function FileExplorerTab({
             onCompareFiles={openCompare}
             onRevealInTree={(path) => void revealFileInTree(path)}
             onNewEntry={startNewEntry}
+            onCreateMemoForFile={onCreateMemoForFile}
             onNotify={onNotify}
           />
         ) : null}

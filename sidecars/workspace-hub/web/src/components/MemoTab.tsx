@@ -35,12 +35,18 @@ import {
 import {
   ArrowDown,
   ArrowUp,
+  ArrowUpRight,
   Braces,
   Check,
+  CircleDot,
   Copy,
+  FileCode2,
   Keyboard,
+  Link2,
+  List,
   Minimize2,
   Pencil,
+  Pin,
   Plus,
   Replace,
   Search,
@@ -54,16 +60,74 @@ import { Input } from '@/components/ui/input';
 import { MEMO_THEME } from '@/lib/codemirror-theme';
 import { copyAndNotify } from '@/lib/notify';
 import { apiFetch } from '@/lib/sidecar';
-import type { MemoNote, MemosState } from '@/types';
-import {
-  createMemoPersistCoordinator,
-  type MemoPersistCoordinator,
-} from '../../../../../src/memo-persist.mjs';
+import { useDismiss } from '@/lib/use-dismiss';
+import type {
+  FileSearchResponse,
+  FileSearchResult,
+  GitHubIssue,
+  MemoFileLink,
+  MemoIssueLink,
+  MemoNote,
+} from '@/types';
+import { sortMemosPinnedFirst } from '../../../../../src/memo-links.mjs';
 import { parseJsonc } from '../../../../../src/preview-parsers.mjs';
 
 interface MemoTabProps {
+  notes: MemoNote[];
+  activeId: string;
+  loading: boolean;
+  saveStatus: 'saved' | 'saving' | 'error';
+  onSelectNote: (id: string) => void;
+  onUpdateContent: (id: string, content: string) => void;
+  onAddNote: () => MemoNote;
+  onRenameNote: (id: string, title: string) => void;
+  onDeleteNote: (id: string) => void;
+  onTogglePin: (id: string) => void;
+  onLinkFile: (id: string, link: MemoFileLink) => void;
+  onUnlinkFile: (id: string, link: MemoFileLink) => void;
+  onLinkIssue: (id: string, link: MemoIssueLink) => void;
+  onUnlinkIssue: (
+    id: string,
+    link: Pick<MemoIssueLink, 'number' | 'repoPath' | 'remoteSlug'>,
+  ) => void;
+  repoPath: string | null;
+  activeFilePath?: string | null;
+  remoteSlug?: string | null;
+  canJumpToIssue: boolean;
+  branchIssueNumber: number | null;
+  issues: GitHubIssue[];
+  issuesLoaded: boolean;
+  onEnsureIssuesLoaded: () => void;
+  onPromoteToIssue: (note: MemoNote) => void;
+  onJumpToFile: (link: MemoFileLink, exists: boolean) => void;
+  onJumpToIssue: (link: MemoIssueLink) => void;
   onNotify: (msg: string, isError?: boolean) => void;
   requestedMemoId?: { id: string; seq: number } | null;
+}
+
+function getBaseName(filePath: string): string {
+  const parts = filePath.split('/').filter(Boolean);
+  return parts[parts.length - 1] || filePath;
+}
+
+function getFolderName(repoPath: string): string {
+  const parts = repoPath.split('/').filter(Boolean);
+  return parts[parts.length - 1] || repoPath;
+}
+
+function normalizeRepoPath(raw?: string | null): string {
+  if (typeof raw !== 'string') return '';
+  return raw.trim().replace(/\\/g, '/').replace(/\/+$/, '');
+}
+
+function countNoteLinks(note: MemoNote): number {
+  return (note.links?.files?.length ?? 0) + (note.links?.issues?.length ?? 0);
+}
+
+function makeSnippet(content: string): string {
+  const clean = content.replace(/\s+/g, ' ').trim();
+  if (!clean) return '빈 메모';
+  return clean.length > 72 ? `${clean.slice(0, 69)}…` : clean;
 }
 
 function addCursorVertical(view: EditorView, direction: -1 | 1): boolean {
@@ -125,17 +189,49 @@ function base64ToUtf8(b64: string): string {
   return new TextDecoder('utf-8', { fatal: true }).decode(bytes);
 }
 
-export function MemoTab({ onNotify, requestedMemoId = null }: MemoTabProps) {
-  const [notes, setNotes] = useState<MemoNote[]>([
-    { id: 'memo-1', title: '메모 1', content: '', updatedAt: new Date().toISOString() },
-  ]);
-  const [activeId, setActiveId] = useState('memo-1');
-  const [loading, setLoading] = useState(true);
-  const [saveStatus, setSaveStatus] = useState<'saved' | 'saving' | 'error'>('saved');
-
+export function MemoTab({
+  notes,
+  activeId,
+  loading,
+  saveStatus,
+  onSelectNote,
+  onUpdateContent,
+  onAddNote,
+  onRenameNote,
+  onDeleteNote,
+  onTogglePin,
+  onLinkFile,
+  onUnlinkFile,
+  onLinkIssue,
+  onUnlinkIssue,
+  repoPath,
+  activeFilePath = null,
+  remoteSlug = null,
+  canJumpToIssue,
+  branchIssueNumber,
+  issues,
+  issuesLoaded,
+  onEnsureIssuesLoaded,
+  onPromoteToIssue,
+  onJumpToFile,
+  onJumpToIssue,
+  onNotify,
+  requestedMemoId = null,
+}: MemoTabProps) {
   // Rename state
   const [renaming, setRenaming] = useState(false);
   const [renameDraft, setRenameDraft] = useState('');
+
+  // List & link panels
+  const [listOpen, setListOpen] = useState(false);
+  const [linkMenuOpen, setLinkMenuOpen] = useState(false);
+  const [linkTab, setLinkTab] = useState<'file' | 'issue'>('file');
+  const [linkSearch, setLinkSearch] = useState('');
+  const [fileSearchResults, setFileSearchResults] = useState<FileSearchResult[]>([]);
+  const [fileSearchLoading, setFileSearchLoading] = useState(false);
+  const [fileExistsMap, setFileExistsMap] = useState<Record<string, boolean>>({});
+  const linkMenuRef = useRef<HTMLDivElement | null>(null);
+  useDismiss(linkMenuOpen, linkMenuRef, () => setLinkMenuOpen(false));
 
   // Search & Replace panel state
   const [searchOpen, setSearchOpen] = useState(false);
@@ -166,48 +262,27 @@ export function MemoTab({ onNotify, requestedMemoId = null }: MemoTabProps) {
   const langCompartmentRef = useRef(new Compartment());
   const searchInputRef = useRef<HTMLInputElement | null>(null);
   const replaceInputRef = useRef<HTMLInputElement | null>(null);
-  const loadedRef = useRef(false);
   const syncingDocRef = useRef(false);
-  const persistCoordinatorRef = useRef<MemoPersistCoordinator<MemoNote> | null>(null);
-  if (persistCoordinatorRef.current === null) {
-    persistCoordinatorRef.current = createMemoPersistCoordinator<MemoNote>({
-      persist: async (nextNotes, nextActiveId) => {
-        await apiFetch('/api/memos', {
-          method: 'PUT',
-          body: JSON.stringify({ activeId: nextActiveId, notes: nextNotes }),
-        });
-      },
-      onStatusChange: (status) => {
-        setSaveStatus(status);
-      },
-    });
-  }
+  const syncedNoteIdRef = useRef<string | null>(null);
+  const syncedLoadedRef = useRef(false);
   const activeIdRef = useRef(activeId);
   activeIdRef.current = activeId;
-  const notesRef = useRef(notes);
-  notesRef.current = notes;
+  const onUpdateContentRef = useRef(onUpdateContent);
+  onUpdateContentRef.current = onUpdateContent;
   const lastRequestedMemoSeqRef = useRef<number>(-1);
-  const pendingMemoIdRef = useRef<string | null>(null);
   const searchOpenRef = useRef(searchOpen);
   searchOpenRef.current = searchOpen;
   const searchTextRef = useRef(searchText);
   searchTextRef.current = searchText;
   const isJsonLangRef = useRef(false);
+  const fileSearchSeqRef = useRef(0);
 
+  const sortedNotes = useMemo(() => sortMemosPinnedFirst(notes), [notes]);
   const activeNote = useMemo(
     () => notes.find((n) => n.id === activeId) || notes[0] || null,
     [notes, activeId],
   );
-
-  const flushPersist = useCallback((nextNotes: MemoNote[], nextActiveId: string) => {
-    if (!loadedRef.current) return;
-    void persistCoordinatorRef.current?.flushNow(nextNotes, nextActiveId);
-  }, []);
-
-  const schedulePersist = useCallback((nextNotes: MemoNote[], nextActiveId: string) => {
-    if (!loadedRef.current) return;
-    persistCoordinatorRef.current?.schedule(nextNotes, nextActiveId);
-  }, []);
+  const normCurrentRepo = normalizeRepoPath(repoPath);
 
   const updateCursorStats = useCallback((view: EditorView) => {
     const { state } = view;
@@ -234,6 +309,25 @@ export function MemoTab({ onNotify, requestedMemoId = null }: MemoTabProps) {
       });
     });
   }, []);
+
+  const replaceEditorDoc = useCallback(
+    (content: string, { focus = false }: { focus?: boolean } = {}) => {
+      const view = viewRef.current;
+      if (!view) return;
+      if (view.state.doc.toString() !== content) {
+        syncingDocRef.current = true;
+        view.dispatch({
+          changes: { from: 0, to: view.state.doc.length, insert: content },
+          selection: EditorSelection.cursor(0),
+        });
+        syncingDocRef.current = false;
+      }
+      syncLanguageExtension(view, content);
+      updateCursorStats(view);
+      if (focus) view.focus();
+    },
+    [syncLanguageExtension, updateCursorStats],
+  );
 
   // Mount CodeMirror 6 EditorView once
   // biome-ignore lint/correctness/useExhaustiveDependencies: the editor is created once; the callbacks it uses read refs, so they never go stale
@@ -337,15 +431,8 @@ export function MemoTab({ onNotify, requestedMemoId = null }: MemoTabProps) {
           }
           if (update.docChanged && !syncingDocRef.current) {
             const nextText = update.state.doc.toString();
-            const currentId = activeIdRef.current;
-            const now = new Date().toISOString();
-            const nextNotes = notesRef.current.map((n) =>
-              n.id === currentId ? { ...n, content: nextText, updatedAt: now } : n,
-            );
-            notesRef.current = nextNotes;
-            setNotes(nextNotes);
             syncLanguageExtension(update.view, nextText);
-            schedulePersist(nextNotes, currentId);
+            onUpdateContentRef.current(activeIdRef.current, nextText);
           }
         }),
       ],
@@ -356,58 +443,100 @@ export function MemoTab({ onNotify, requestedMemoId = null }: MemoTabProps) {
     updateCursorStats(view);
 
     return () => {
-      void persistCoordinatorRef.current?.dispose({ flush: loadedRef.current });
       view.destroy();
       viewRef.current = null;
     };
   }, []);
 
-  // Load persisted memos on mount
+  // Synchronize CodeMirror doc ONLY on initial hydration or when switching active note ID
   useEffect(() => {
-    let cancelled = false;
-    (async () => {
-      try {
-        const data = await apiFetch<MemosState>('/api/memos');
-        if (cancelled) return;
-        const nextNotes =
-          Array.isArray(data.notes) && data.notes.length > 0
-            ? data.notes
-            : [{ id: 'memo-1', title: '메모 1', content: '', updatedAt: new Date().toISOString() }];
-        const nextActive =
-          pendingMemoIdRef.current && nextNotes.some((n) => n.id === pendingMemoIdRef.current)
-            ? pendingMemoIdRef.current
-            : nextNotes.some((n) => n.id === data.activeId)
-              ? data.activeId
-              : nextNotes[0].id;
-        pendingMemoIdRef.current = null;
-        persistCoordinatorRef.current?.cancelPending();
-        setNotes(nextNotes);
-        setActiveId(nextActive);
-        notesRef.current = nextNotes;
-        activeIdRef.current = nextActive;
-        loadedRef.current = true;
+    if (!viewRef.current || !activeNote) return;
+    if (!loading && !syncedLoadedRef.current) {
+      syncedLoadedRef.current = true;
+      syncedNoteIdRef.current = activeNote.id;
+      replaceEditorDoc(activeNote.content);
+      return;
+    }
+    if (syncedNoteIdRef.current !== activeNote.id) {
+      syncedNoteIdRef.current = activeNote.id;
+      replaceEditorDoc(activeNote.content);
+    }
+  }, [loading, activeNote, replaceEditorDoc]);
 
-        const targetNote = nextNotes.find((n) => n.id === nextActive) || nextNotes[0];
-        const view = viewRef.current;
-        if (view && targetNote) {
-          syncingDocRef.current = true;
-          view.dispatch({
-            changes: { from: 0, to: view.state.doc.length, insert: targetNote.content },
-          });
-          syncingDocRef.current = false;
-          syncLanguageExtension(view, targetNote.content);
-          updateCursorStats(view);
+  // Verify existence of linked files in the active workspace so deleted files render safely
+  const linkedFilePathsKey = useMemo(() => {
+    if (!normCurrentRepo) return '';
+    const paths = new Set<string>();
+    for (const note of notes) {
+      for (const f of note.links?.files || []) {
+        if (normalizeRepoPath(f.repoPath) === normCurrentRepo && f.path) {
+          paths.add(f.path);
         }
-      } catch {
-        loadedRef.current = true;
-      } finally {
-        if (!cancelled) setLoading(false);
       }
-    })();
+    }
+    return Array.from(paths).sort().join('\n');
+  }, [notes, normCurrentRepo]);
+
+  useEffect(() => {
+    if (!repoPath || !linkedFilePathsKey) {
+      setFileExistsMap({});
+      return;
+    }
+    let cancelled = false;
+    const paths = linkedFilePathsKey.split('\n').filter(Boolean);
+    void apiFetch<{ exists: Record<string, boolean> }>('/api/files/check-exists', {
+      method: 'POST',
+      body: JSON.stringify({ repoPath, paths }),
+    })
+      .then((res) => {
+        if (!cancelled && res?.exists) setFileExistsMap(res.exists);
+      })
+      .catch(() => {
+        // Keep unknown paths as assumed-existing when probe fails transiently.
+      });
     return () => {
       cancelled = true;
     };
-  }, [syncLanguageExtension, updateCursorStats]);
+  }, [repoPath, linkedFilePathsKey]);
+
+  // Load issues when opening link popover on the issue tab
+  useEffect(() => {
+    if (linkMenuOpen && linkTab === 'issue' && canJumpToIssue && !issuesLoaded) {
+      onEnsureIssuesLoaded();
+    }
+  }, [linkMenuOpen, linkTab, canJumpToIssue, issuesLoaded, onEnsureIssuesLoaded]);
+
+  // Debounced file search inside the link popover
+  useEffect(() => {
+    if (!linkMenuOpen || linkTab !== 'file' || !repoPath) {
+      setFileSearchLoading(false);
+      return;
+    }
+    const q = linkSearch.trim();
+    if (!q) {
+      setFileSearchResults([]);
+      setFileSearchLoading(false);
+      return;
+    }
+    const seq = ++fileSearchSeqRef.current;
+    setFileSearchLoading(true);
+    const timer = window.setTimeout(() => {
+      const qs = new URLSearchParams({ repoPath, q, limit: '15' });
+      void apiFetch<FileSearchResponse>(`/api/files/search?${qs.toString()}`)
+        .then((res) => {
+          if (seq !== fileSearchSeqRef.current) return;
+          setFileSearchResults((res.results || []).filter((r) => r.type === 'file'));
+        })
+        .catch(() => {
+          if (seq !== fileSearchSeqRef.current) return;
+          setFileSearchResults([]);
+        })
+        .finally(() => {
+          if (seq === fileSearchSeqRef.current) setFileSearchLoading(false);
+        });
+    }, 150);
+    return () => window.clearTimeout(timer);
+  }, [linkMenuOpen, linkTab, repoPath, linkSearch]);
 
   // Sync search query & match counter with CodeMirror
   const recomputeSearch = useCallback(() => {
@@ -450,114 +579,83 @@ export function MemoTab({ onNotify, requestedMemoId = null }: MemoTabProps) {
   }, [recomputeSearch, notes, activeId]);
 
   const switchNote = (nextId: string) => {
-    const currentId = activeIdRef.current;
-    const currentNotes = notesRef.current;
-    if (nextId === currentId) return;
-    const target = currentNotes.find((n) => n.id === nextId);
-    if (!target) return;
-    setActiveId(nextId);
-    activeIdRef.current = nextId;
+    if (nextId === activeIdRef.current) return;
     setRenaming(false);
-
-    const view = viewRef.current;
-    if (view) {
-      syncingDocRef.current = true;
-      view.dispatch({
-        changes: { from: 0, to: view.state.doc.length, insert: target.content },
-        selection: EditorSelection.cursor(0),
-      });
-      syncingDocRef.current = false;
-      syncLanguageExtension(view, target.content);
-      updateCursorStats(view);
-      view.focus();
+    onSelectNote(nextId);
+    const target = notes.find((n) => n.id === nextId);
+    if (target) {
+      syncedNoteIdRef.current = target.id;
+      replaceEditorDoc(target.content, { focus: true });
     }
-    flushPersist(currentNotes, nextId);
   };
 
-  // Switch note when requested externally (e.g. from the command palette).
+  // Switch note when requested externally (e.g. from the command palette, File or Issue tab).
   useEffect(() => {
     if (!requestedMemoId || requestedMemoId.seq === lastRequestedMemoSeqRef.current) return;
     lastRequestedMemoSeqRef.current = requestedMemoId.seq;
-    if (!loadedRef.current) {
-      pendingMemoIdRef.current = requestedMemoId.id;
-      return;
-    }
-    const target = notesRef.current.find((n) => n.id === requestedMemoId.id);
-    if (!target || target.id === activeIdRef.current) return;
-    setActiveId(target.id);
-    activeIdRef.current = target.id;
     setRenaming(false);
-    const view = viewRef.current;
-    if (view) {
-      syncingDocRef.current = true;
-      view.dispatch({
-        changes: { from: 0, to: view.state.doc.length, insert: target.content },
-        selection: EditorSelection.cursor(0),
-      });
-      syncingDocRef.current = false;
-      syncLanguageExtension(view, target.content);
-      updateCursorStats(view);
-      view.focus();
+    onSelectNote(requestedMemoId.id);
+    const target = notes.find((n) => n.id === requestedMemoId.id);
+    if (target) {
+      syncedNoteIdRef.current = target.id;
+      replaceEditorDoc(target.content, { focus: true });
     }
-    flushPersist(notesRef.current, target.id);
-  }, [requestedMemoId, syncLanguageExtension, updateCursorStats, flushPersist]);
+  }, [requestedMemoId, notes, onSelectNote, replaceEditorDoc]);
 
   const handleAddNote = () => {
-    const currentNotes = notesRef.current;
-    const newId = `memo-${Date.now().toString(36)}`;
-    const newNote: MemoNote = {
-      id: newId,
-      title: `메모 ${currentNotes.length + 1}`,
-      content: '',
-      updatedAt: new Date().toISOString(),
-    };
-    const nextNotes = [...currentNotes, newNote];
-    setNotes(nextNotes);
-    notesRef.current = nextNotes;
-    setActiveId(newId);
-    activeIdRef.current = newId;
     setRenaming(false);
-
-    const view = viewRef.current;
-    if (view) {
-      syncingDocRef.current = true;
-      view.dispatch({
-        changes: { from: 0, to: view.state.doc.length, insert: '' },
-        selection: EditorSelection.cursor(0),
-      });
-      syncingDocRef.current = false;
-      syncLanguageExtension(view, '');
-      updateCursorStats(view);
-      view.focus();
-    }
-    flushPersist(nextNotes, newId);
+    const created = onAddNote();
+    syncedNoteIdRef.current = created.id;
+    replaceEditorDoc('', { focus: true });
   };
 
   const handleDeleteNote = () => {
-    const currentNotes = notesRef.current;
-    const currentId = activeIdRef.current;
-    if (currentNotes.length <= 1) return;
-    const nextNotes = currentNotes.filter((n) => n.id !== currentId);
-    const nextActive = nextNotes[0].id;
-    setNotes(nextNotes);
-    notesRef.current = nextNotes;
-    setActiveId(nextActive);
-    activeIdRef.current = nextActive;
+    if (notes.length <= 1) return;
     setRenaming(false);
-
-    const view = viewRef.current;
-    if (view) {
-      syncingDocRef.current = true;
-      view.dispatch({
-        changes: { from: 0, to: view.state.doc.length, insert: nextNotes[0].content },
-        selection: EditorSelection.cursor(0),
-      });
-      syncingDocRef.current = false;
-      syncLanguageExtension(view, nextNotes[0].content);
-      updateCursorStats(view);
-    }
-    flushPersist(nextNotes, nextActive);
+    onDeleteNote(activeId);
   };
+
+  const resolveIssueDisplay = useCallback(
+    (link: MemoIssueLink) => {
+      const linkSlug = link.remoteSlug?.trim().toLowerCase() || '';
+      const curSlug = remoteSlug?.trim().toLowerCase() || '';
+      const sameRepo =
+        linkSlug && curSlug
+          ? linkSlug === curSlug
+          : normalizeRepoPath(link.repoPath) === normCurrentRepo;
+      const found = sameRepo ? issues.find((i) => i.number === link.number) : undefined;
+      return {
+        sameRepo,
+        found,
+        isClosed: found ? String(found.state).toUpperCase() === 'CLOSED' : false,
+        title: found?.title || link.titleSnapshot || `이슈 #${link.number}`,
+      };
+    },
+    [issues, remoteSlug, normCurrentRepo],
+  );
+
+  const isFileLinkMissing = useCallback(
+    (link: MemoFileLink) => {
+      const sameRepo = normalizeRepoPath(link.repoPath) === normCurrentRepo;
+      if (!sameRepo) return false;
+      return fileExistsMap[link.path] === false;
+    },
+    [normCurrentRepo, fileExistsMap],
+  );
+
+  const filteredIssuesForLink = useMemo(() => {
+    const q = linkSearch.trim().toLowerCase();
+    return issues
+      .filter((iss) => {
+        if (!q) return true;
+        return (
+          `#${iss.number}`.includes(q) ||
+          String(iss.number).includes(q) ||
+          (iss.title || '').toLowerCase().includes(q)
+        );
+      })
+      .slice(0, 12);
+  }, [issues, linkSearch]);
 
   const applyTransform = (
     fn: (text: string) => string,
@@ -607,24 +705,26 @@ export function MemoTab({ onNotify, requestedMemoId = null }: MemoTabProps) {
       {/* Note Switcher Bar */}
       <div className="flex shrink-0 items-center justify-between gap-2 border-b border-[var(--ui-border)] bg-[var(--ui-subtle)] px-3 py-1.5">
         <div className="flex min-w-0 flex-1 items-center gap-1 overflow-x-auto">
+          <Button
+            type="button"
+            variant={listOpen ? 'secondary' : 'ghost'}
+            size="icon"
+            className="h-6 w-6 shrink-0"
+            title="메모 목록 및 연결 보기"
+            aria-label="메모 목록 보기"
+            aria-pressed={listOpen}
+            onClick={() => setListOpen((prev) => !prev)}
+          >
+            <List className="h-3.5 w-3.5" />
+          </Button>
           {renaming && activeNote ? (
             <form
               className="flex items-center gap-1"
               onSubmit={(e) => {
                 e.preventDefault();
-                const currentId = activeIdRef.current;
-                const currentNotes = notesRef.current;
-                const currentNote = currentNotes.find((n) => n.id === currentId) || activeNote;
-                const clean = renameDraft.trim() || currentNote.title;
-                const nextNotes = currentNotes.map((n) =>
-                  n.id === currentId
-                    ? { ...n, title: clean, updatedAt: new Date().toISOString() }
-                    : n,
-                );
-                setNotes(nextNotes);
-                notesRef.current = nextNotes;
+                const clean = renameDraft.trim() || activeNote.title;
+                onRenameNote(activeNote.id, clean);
                 setRenaming(false);
-                flushPersist(nextNotes, currentId);
               }}
             >
               <Input
@@ -636,8 +736,9 @@ export function MemoTab({ onNotify, requestedMemoId = null }: MemoTabProps) {
               />
             </form>
           ) : (
-            notes.map((note) => {
+            sortedNotes.map((note) => {
               const active = note.id === activeId;
+              const linkCount = countNoteLinks(note);
               return (
                 <button
                   key={note.id}
@@ -649,13 +750,21 @@ export function MemoTab({ onNotify, requestedMemoId = null }: MemoTabProps) {
                       setRenaming(true);
                     }
                   }}
-                  className={`shrink-0 rounded px-2 py-0.5 text-xs transition-colors cursor-pointer ${
+                  className={`inline-flex shrink-0 items-center gap-1 rounded px-2 py-0.5 text-xs transition-colors cursor-pointer ${
                     active
                       ? 'border border-[var(--ui-border-strong)] bg-[var(--ui-card)] font-medium text-[var(--ui-fg)] shadow-xs'
                       : 'text-[var(--ui-muted)] hover:bg-[var(--ui-hover)] hover:text-[var(--ui-fg)]'
                   }`}
                 >
-                  {note.title}
+                  {note.pinned ? (
+                    <Pin className="h-2.5 w-2.5 shrink-0 text-[var(--ui-primary)]" />
+                  ) : null}
+                  <span>{note.title}</span>
+                  {linkCount > 0 ? (
+                    <span className="font-mono-code tabular text-[10px] text-[var(--ui-muted)]">
+                      {linkCount}
+                    </span>
+                  ) : null}
                 </button>
               );
             })
@@ -672,19 +781,33 @@ export function MemoTab({ onNotify, requestedMemoId = null }: MemoTabProps) {
             <Plus className="h-3.5 w-3.5" />
           </Button>
           {activeNote ? (
-            <Button
-              type="button"
-              variant="ghost"
-              size="icon"
-              className="h-6 w-6 shrink-0"
-              title="메모 이름 수정"
-              onClick={() => {
-                setRenameDraft(activeNote.title);
-                setRenaming(true);
-              }}
-            >
-              <Pencil className="h-3 w-3" />
-            </Button>
+            <>
+              <Button
+                type="button"
+                variant={activeNote.pinned ? 'secondary' : 'ghost'}
+                size="icon"
+                className={`h-6 w-6 shrink-0 ${activeNote.pinned ? 'text-[var(--ui-primary)]' : ''}`}
+                title={activeNote.pinned ? '고정 해제' : '메모 상단 고정'}
+                aria-label={activeNote.pinned ? '메모 고정 해제' : '메모 고정'}
+                aria-pressed={Boolean(activeNote.pinned)}
+                onClick={() => onTogglePin(activeNote.id)}
+              >
+                <Pin className="h-3 w-3" />
+              </Button>
+              <Button
+                type="button"
+                variant="ghost"
+                size="icon"
+                className="h-6 w-6 shrink-0"
+                title="메모 이름 수정"
+                onClick={() => {
+                  setRenameDraft(activeNote.title);
+                  setRenaming(true);
+                }}
+              >
+                <Pencil className="h-3 w-3" />
+              </Button>
+            </>
           ) : null}
           {notes.length > 1 ? (
             <Button
@@ -711,9 +834,309 @@ export function MemoTab({ onNotify, requestedMemoId = null }: MemoTabProps) {
         </span>
       </div>
 
+      {/* Expandable Memo List with Clickable Link Badges */}
+      {listOpen ? (
+        <div className="max-h-52 shrink-0 overflow-y-auto border-b border-[var(--ui-border-strong)] bg-[var(--ui-card)] divide-y divide-[var(--ui-border)]">
+          {sortedNotes.map((note) => {
+            const isActive = note.id === activeId;
+            const fileLinks = note.links?.files || [];
+            const issueLinks = note.links?.issues || [];
+            return (
+              <div
+                key={note.id}
+                className={`px-3 py-2 text-xs transition-colors ${
+                  isActive ? 'bg-[var(--ui-accent-soft)]' : 'hover:bg-[var(--ui-hover)]'
+                }`}
+              >
+                <div className="flex items-center gap-1.5">
+                  <button
+                    type="button"
+                    onClick={() => onTogglePin(note.id)}
+                    title={note.pinned ? '고정 해제' : '고정'}
+                    aria-label={`${note.title} ${note.pinned ? '고정 해제' : '고정'}`}
+                    className={`rounded p-0.5 cursor-pointer ${
+                      note.pinned
+                        ? 'text-[var(--ui-primary)]'
+                        : 'text-[var(--ui-muted)] hover:text-[var(--ui-fg)]'
+                    }`}
+                  >
+                    <Pin className="h-3 w-3" />
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => switchNote(note.id)}
+                    className="flex min-w-0 flex-1 items-center gap-2 text-left cursor-pointer"
+                  >
+                    <span className="truncate font-medium text-[var(--ui-fg)]">{note.title}</span>
+                    <span className="truncate text-[11px] text-[var(--ui-muted)]">
+                      {makeSnippet(note.content)}
+                    </span>
+                  </button>
+                </div>
+                {fileLinks.length > 0 || issueLinks.length > 0 ? (
+                  <div className="mt-1.5 flex flex-wrap items-center gap-1 pl-5">
+                    {fileLinks.map((fl) => {
+                      const missing = isFileLinkMissing(fl);
+                      const sameRepo = normalizeRepoPath(fl.repoPath) === normCurrentRepo;
+                      return (
+                        <button
+                          key={`${fl.repoPath}::${fl.path}`}
+                          type="button"
+                          onClick={() => onJumpToFile(fl, !missing)}
+                          title={`${sameRepo ? '' : `[${getFolderName(fl.repoPath)}] `}${fl.path}${missing ? ' (삭제됨)' : ''}`}
+                          className={`inline-flex max-w-[180px] items-center gap-1 rounded border px-1.5 py-[1px] font-mono-code text-[10.5px] cursor-pointer ${
+                            missing
+                              ? 'border-[var(--ui-border)] bg-[var(--ui-subtle)] text-[var(--ui-muted)] line-through'
+                              : 'border-[var(--ui-border-strong)] bg-[var(--ui-subtle)] text-[var(--ui-soft)] hover:border-[var(--ui-primary)] hover:text-[var(--ui-primary)]'
+                          }`}
+                        >
+                          <FileCode2 className="h-2.5 w-2.5 shrink-0" />
+                          <span className="truncate">
+                            {sameRepo ? '' : `${getFolderName(fl.repoPath)}:`}
+                            {getBaseName(fl.path)}
+                          </span>
+                          {missing ? <span className="no-underline shrink-0">삭제됨</span> : null}
+                        </button>
+                      );
+                    })}
+                    {issueLinks.map((il) => {
+                      const info = resolveIssueDisplay(il);
+                      return (
+                        <button
+                          key={`${il.remoteSlug || il.repoPath || ''}::${il.number}`}
+                          type="button"
+                          onClick={() => onJumpToIssue(il)}
+                          title={`${info.title}${info.isClosed ? ' (닫힘)' : ''}`}
+                          className={`inline-flex items-center gap-1 rounded border px-1.5 py-[1px] font-mono-code text-[10.5px] cursor-pointer ${
+                            info.isClosed
+                              ? 'border-[var(--ui-border)] bg-[var(--ui-subtle)] text-[var(--ui-muted)]'
+                              : 'border-[color-mix(in_srgb,var(--ui-ok)_35%,transparent)] bg-[color-mix(in_srgb,var(--ui-ok)_10%,transparent)] text-[var(--ui-ok)] hover:underline'
+                          }`}
+                        >
+                          <CircleDot className="h-2.5 w-2.5 shrink-0" />
+                          <span>#{il.number}</span>
+                          {info.isClosed ? <span>닫힘</span> : null}
+                        </button>
+                      );
+                    })}
+                  </div>
+                ) : null}
+              </div>
+            );
+          })}
+        </div>
+      ) : null}
+
       {/* Developer Utility Toolbar */}
       <div className="flex shrink-0 flex-wrap items-center justify-between gap-1.5 border-b border-[var(--ui-border)] px-3 py-1.5">
         <div className="flex flex-wrap items-center gap-1">
+          {activeNote ? (
+            <>
+              <Button
+                type="button"
+                variant="default"
+                size="sm"
+                disabled={!canJumpToIssue}
+                title={
+                  canJumpToIssue
+                    ? '이 메모를 제목·본문이 채워진 GitHub 이슈 초안으로 열기'
+                    : 'GitHub 원격 저장소가 연결된 워크스페이스에서만 이슈로 승격할 수 있습니다'
+                }
+                onClick={() => onPromoteToIssue(activeNote)}
+              >
+                <ArrowUpRight className="h-3 w-3" />
+                이슈로 승격
+              </Button>
+              <div ref={linkMenuRef} className="relative">
+                <Button
+                  type="button"
+                  variant={linkMenuOpen ? 'secondary' : 'outline'}
+                  size="sm"
+                  aria-expanded={linkMenuOpen}
+                  onClick={() => {
+                    setLinkSearch('');
+                    setLinkMenuOpen((prev) => !prev);
+                  }}
+                >
+                  <Link2 className="h-3 w-3" />
+                  연결 +
+                </Button>
+                {linkMenuOpen ? (
+                  <div
+                    role="dialog"
+                    aria-label="메모에 파일 또는 이슈 연결"
+                    className="absolute left-0 top-full z-40 mt-1.5 w-72 max-w-[calc(100vw-24px)] rounded-lg border border-[var(--ui-border-strong)] bg-[var(--ui-card)] p-2.5 text-xs shadow-lg space-y-2"
+                  >
+                    <div className="grid grid-cols-2 gap-1 rounded border border-[var(--ui-border)] bg-[var(--ui-subtle)] p-0.5">
+                      <button
+                        type="button"
+                        aria-pressed={linkTab === 'file'}
+                        onClick={() => {
+                          setLinkTab('file');
+                          setLinkSearch('');
+                        }}
+                        className={`rounded px-2 py-1 text-[11.5px] cursor-pointer ${
+                          linkTab === 'file'
+                            ? 'bg-[var(--ui-card)] font-medium text-[var(--ui-fg)] shadow-xs'
+                            : 'text-[var(--ui-muted)]'
+                        }`}
+                      >
+                        파일 연결
+                      </button>
+                      <button
+                        type="button"
+                        aria-pressed={linkTab === 'issue'}
+                        onClick={() => {
+                          setLinkTab('issue');
+                          setLinkSearch('');
+                        }}
+                        className={`rounded px-2 py-1 text-[11.5px] cursor-pointer ${
+                          linkTab === 'issue'
+                            ? 'bg-[var(--ui-card)] font-medium text-[var(--ui-fg)] shadow-xs'
+                            : 'text-[var(--ui-muted)]'
+                        }`}
+                      >
+                        이슈 연결
+                      </button>
+                    </div>
+
+                    {linkTab === 'file' ? (
+                      <div className="space-y-2">
+                        {repoPath && activeFilePath ? (
+                          <button
+                            type="button"
+                            onClick={() => {
+                              onLinkFile(activeNote.id, { repoPath, path: activeFilePath });
+                              setLinkMenuOpen(false);
+                              onNotify(`파일을 연결했습니다: ${activeFilePath}`);
+                            }}
+                            className="flex w-full items-center gap-1.5 rounded border border-[color-mix(in_srgb,var(--ui-primary)_35%,transparent)] bg-[var(--ui-accent-soft)] px-2 py-1.5 text-left text-[11.5px] font-medium text-[var(--ui-primary)] hover:brightness-105 cursor-pointer"
+                          >
+                            <FileCode2 className="h-3.5 w-3.5 shrink-0" />
+                            <span className="truncate">현재 파일: {activeFilePath}</span>
+                          </button>
+                        ) : null}
+                        <Input
+                          value={linkSearch}
+                          onChange={(e) => setLinkSearch(e.target.value)}
+                          placeholder="파일명 또는 경로 검색…"
+                          aria-label="연결할 파일 검색"
+                          className="h-7 text-xs"
+                          autoFocus
+                        />
+                        <div className="max-h-40 space-y-0.5 overflow-y-auto">
+                          {fileSearchLoading ? (
+                            <div className="px-2 py-2 text-[11px] text-[var(--ui-muted)]">
+                              검색 중…
+                            </div>
+                          ) : fileSearchResults.length === 0 ? (
+                            <div className="px-2 py-2 text-[11px] text-[var(--ui-muted)]">
+                              {linkSearch.trim()
+                                ? '일치하는 파일이 없습니다.'
+                                : '파일 이름을 입력해 검색하세요.'}
+                            </div>
+                          ) : (
+                            fileSearchResults.map((res) => (
+                              <button
+                                key={res.path}
+                                type="button"
+                                disabled={!repoPath}
+                                onClick={() => {
+                                  if (!repoPath) return;
+                                  onLinkFile(activeNote.id, { repoPath, path: res.path });
+                                  setLinkMenuOpen(false);
+                                  onNotify(`파일을 연결했습니다: ${res.path}`);
+                                }}
+                                className="flex w-full items-center gap-1.5 rounded px-2 py-1 text-left hover:bg-[var(--ui-hover)] cursor-pointer"
+                              >
+                                <FileCode2 className="h-3 w-3 shrink-0 text-[var(--ui-muted)]" />
+                                <span className="font-mono-code truncate text-[11px]">
+                                  {res.path}
+                                </span>
+                              </button>
+                            ))
+                          )}
+                        </div>
+                      </div>
+                    ) : !canJumpToIssue ? (
+                      <div className="px-1 py-2 text-[11px] text-[var(--ui-muted)]">
+                        GitHub 원격 저장소가 연결된 워크스페이스에서만 이슈를 연결할 수 있습니다.
+                      </div>
+                    ) : (
+                      <div className="space-y-2">
+                        {branchIssueNumber ? (
+                          <button
+                            type="button"
+                            onClick={() => {
+                              const matched = issues.find((i) => i.number === branchIssueNumber);
+                              onLinkIssue(activeNote.id, {
+                                number: branchIssueNumber,
+                                repoPath,
+                                remoteSlug,
+                                titleSnapshot: matched?.title ?? null,
+                              });
+                              setLinkMenuOpen(false);
+                              onNotify(`#${branchIssueNumber} 이슈를 연결했습니다.`);
+                            }}
+                            className="flex w-full items-center gap-1.5 rounded border border-[color-mix(in_srgb,var(--ui-primary)_35%,transparent)] bg-[var(--ui-accent-soft)] px-2 py-1.5 text-left text-[11.5px] font-medium text-[var(--ui-primary)] hover:brightness-105 cursor-pointer"
+                          >
+                            <CircleDot className="h-3.5 w-3.5 shrink-0" />
+                            <span>현재 브랜치 이슈 #{branchIssueNumber}</span>
+                          </button>
+                        ) : null}
+                        <Input
+                          value={linkSearch}
+                          onChange={(e) => setLinkSearch(e.target.value)}
+                          placeholder="#번호 또는 제목 검색…"
+                          aria-label="연결할 이슈 검색"
+                          className="h-7 text-xs"
+                          autoFocus
+                        />
+                        <div className="max-h-40 space-y-0.5 overflow-y-auto">
+                          {filteredIssuesForLink.length === 0 ? (
+                            <div className="px-2 py-2 text-[11px] text-[var(--ui-muted)]">
+                              일치하는 이슈가 없습니다.
+                            </div>
+                          ) : (
+                            filteredIssuesForLink.map((iss) => {
+                              const isClosed = String(iss.state).toUpperCase() === 'CLOSED';
+                              return (
+                                <button
+                                  key={iss.number}
+                                  type="button"
+                                  onClick={() => {
+                                    onLinkIssue(activeNote.id, {
+                                      number: iss.number,
+                                      repoPath,
+                                      remoteSlug,
+                                      titleSnapshot: iss.title,
+                                    });
+                                    setLinkMenuOpen(false);
+                                    onNotify(`#${iss.number} 이슈를 연결했습니다.`);
+                                  }}
+                                  className="flex w-full items-center gap-1.5 rounded px-2 py-1 text-left hover:bg-[var(--ui-hover)] cursor-pointer"
+                                >
+                                  <CircleDot
+                                    className={`h-3 w-3 shrink-0 ${
+                                      isClosed ? 'text-[var(--ui-muted)]' : 'text-[var(--ui-ok)]'
+                                    }`}
+                                  />
+                                  <span className="font-mono-code shrink-0 text-[10.5px] text-[var(--ui-muted)]">
+                                    #{iss.number}
+                                  </span>
+                                  <span className="truncate text-[11px]">{iss.title}</span>
+                                </button>
+                              );
+                            })
+                          )}
+                        </div>
+                      </div>
+                    )}
+                  </div>
+                ) : null}
+              </div>
+            </>
+          ) : null}
           <Button
             type="button"
             variant={searchOpen ? 'default' : 'outline'}
@@ -784,6 +1207,91 @@ export function MemoTab({ onNotify, requestedMemoId = null }: MemoTabProps) {
           </Button>
         </div>
       </div>
+
+      {/* Active Memo Linked Files & Issues Strip */}
+      {activeNote && countNoteLinks(activeNote) > 0 ? (
+        <div className="flex shrink-0 flex-wrap items-center gap-1 border-b border-[var(--ui-border)] bg-[var(--ui-subtle)] px-3 py-1.5 text-[11px]">
+          {(activeNote.links?.files || []).map((fl) => {
+            const missing = isFileLinkMissing(fl);
+            const sameRepo = normalizeRepoPath(fl.repoPath) === normCurrentRepo;
+            return (
+              <span
+                key={`${fl.repoPath}::${fl.path}`}
+                className={`inline-flex max-w-[220px] items-center gap-1 rounded border pl-1.5 pr-0.5 py-[1px] font-mono-code ${
+                  missing
+                    ? 'border-[var(--ui-border)] bg-[var(--ui-card)] text-[var(--ui-muted)]'
+                    : 'border-[var(--ui-border-strong)] bg-[var(--ui-card)] text-[var(--ui-fg)]'
+                }`}
+              >
+                <button
+                  type="button"
+                  onClick={() => onJumpToFile(fl, !missing)}
+                  title={`${sameRepo ? '' : `[${getFolderName(fl.repoPath)}] `}${fl.path}${missing ? ' (삭제됨)' : ''}`}
+                  className={`inline-flex min-w-0 items-center gap-1 cursor-pointer hover:text-[var(--ui-primary)] ${
+                    missing ? 'line-through' : ''
+                  }`}
+                >
+                  <FileCode2 className="h-3 w-3 shrink-0" />
+                  <span className="truncate">
+                    {sameRepo ? '' : `${getFolderName(fl.repoPath)}:`}
+                    {fl.path}
+                  </span>
+                  {missing ? (
+                    <span className="shrink-0 rounded bg-[var(--ui-subtle)] px-1 text-[9.5px] no-underline text-[var(--ui-bad)]">
+                      삭제됨
+                    </span>
+                  ) : null}
+                </button>
+                <button
+                  type="button"
+                  aria-label={`${fl.path} 연결 해제`}
+                  onClick={() => onUnlinkFile(activeNote.id, fl)}
+                  className="rounded p-0.5 text-[var(--ui-muted)] hover:bg-[var(--ui-hover)] hover:text-[var(--ui-bad)] cursor-pointer"
+                >
+                  <X className="h-2.5 w-2.5" />
+                </button>
+              </span>
+            );
+          })}
+          {(activeNote.links?.issues || []).map((il) => {
+            const info = resolveIssueDisplay(il);
+            return (
+              <span
+                key={`${il.remoteSlug || il.repoPath || ''}::${il.number}`}
+                className={`inline-flex max-w-[220px] items-center gap-1 rounded border pl-1.5 pr-0.5 py-[1px] ${
+                  info.isClosed
+                    ? 'border-[var(--ui-border)] bg-[var(--ui-card)] text-[var(--ui-muted)]'
+                    : 'border-[color-mix(in_srgb,var(--ui-ok)_35%,transparent)] bg-[color-mix(in_srgb,var(--ui-ok)_10%,transparent)] text-[var(--ui-ok)]'
+                }`}
+              >
+                <button
+                  type="button"
+                  onClick={() => onJumpToIssue(il)}
+                  title={`${info.title}${info.isClosed ? ' (닫힘)' : ''}`}
+                  className="inline-flex min-w-0 items-center gap-1 cursor-pointer hover:underline"
+                >
+                  <CircleDot className="h-3 w-3 shrink-0" />
+                  <span className="font-mono-code shrink-0">#{il.number}</span>
+                  <span className="truncate text-[10.5px] text-[var(--ui-fg)]">{info.title}</span>
+                  {info.isClosed ? (
+                    <span className="shrink-0 rounded bg-[var(--ui-subtle)] px-1 text-[9.5px] text-[var(--ui-muted)]">
+                      닫힘
+                    </span>
+                  ) : null}
+                </button>
+                <button
+                  type="button"
+                  aria-label={`#${il.number} 연결 해제`}
+                  onClick={() => onUnlinkIssue(activeNote.id, il)}
+                  className="rounded p-0.5 text-[var(--ui-muted)] hover:bg-[var(--ui-hover)] hover:text-[var(--ui-bad)] cursor-pointer"
+                >
+                  <X className="h-2.5 w-2.5" />
+                </button>
+              </span>
+            );
+          })}
+        </div>
+      ) : null}
 
       {/* Extra Text Utility Strip */}
       {showTools ? (

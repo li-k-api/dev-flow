@@ -1,5 +1,6 @@
 import { join } from 'node:path';
 import { readJsonSafe, writeJsonAtomic } from '../../../../src/json-file.mjs';
+import { normalizeMemoLinks } from '../../../../src/memo-links.mjs';
 import { isSafeId } from '../../../../src/paths.mjs';
 import { readBodyJson, sendJson } from '../http.mjs';
 
@@ -70,7 +71,19 @@ export function registerMemosRoutes(router, ctx) {
         typeof item.updatedAt === 'string' && item.updatedAt
           ? item.updatedAt
           : new Date().toISOString();
-      normalizedNotes.push({ id, title, content, updatedAt });
+      if (item.pinned !== undefined && typeof item.pinned !== 'boolean') {
+        sendJson(res, 400, { error: 'pinned must be a boolean' });
+        return;
+      }
+      const links = normalizeMemoLinks(item.links);
+      const entry = { id, title, content, updatedAt };
+      if (item.pinned === true) {
+        entry.pinned = true;
+      }
+      if (links) {
+        entry.links = links;
+      }
+      normalizedNotes.push(entry);
     }
     const activeId =
       typeof body.activeId === 'string' && normalizedNotes.some((n) => n.id === body.activeId)

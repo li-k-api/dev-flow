@@ -631,6 +631,30 @@ export function registerFilesRoutes(router, ctx) {
     return;
   });
 
+  // Batch check whether linked workspace files still exist on disk (avoids false "missing" on lazy tree).
+  router.add('POST', '/api/files/check-exists', async ({ req, res }) => {
+    const body = await readBodyJson(req);
+    const rootReal = resolveWorkspaceRoot(body?.repoPath);
+    const rawPaths = Array.isArray(body?.paths) ? body.paths : [];
+    const exists = {};
+    const seen = new Set();
+    for (const raw of rawPaths) {
+      if (seen.size >= 50) break;
+      if (typeof raw !== 'string') continue;
+      const trimmed = raw.trim();
+      if (!trimmed || seen.has(trimmed)) continue;
+      seen.add(trimmed);
+      try {
+        const { targetAbs } = resolveWorkspaceFile(rootReal, trimmed, { allowMissing: true });
+        exists[trimmed] = existsSync(targetAbs);
+      } catch {
+        exists[trimmed] = false;
+      }
+    }
+    sendJson(res, 200, { exists });
+    return;
+  });
+
   router.add('GET', '/api/files/preview', async ({ res, url }) => {
     const rootReal = resolveWorkspaceRoot(url.searchParams.get('repoPath'));
     const reqPath = url.searchParams.get('path') || '';

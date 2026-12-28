@@ -12,6 +12,7 @@ import { WorkspacePresetDialog } from '@/components/WorkspacePresetDialog';
 import { useFileTree } from '@/hooks/useFileTree';
 import { GIT_GRAPH_PAGE_SIZE, useGitGraph } from '@/hooks/useGitGraph';
 import { useIssues } from '@/hooks/useIssues';
+import { useMemos } from '@/hooks/useMemos';
 import { useRepoTarget } from '@/hooks/useRepoTarget';
 import type { PromptDeliveryMode } from '@/lib/notify';
 import {
@@ -32,6 +33,10 @@ import type {
   GitHubIssue,
   GitInfo,
   GitStashListResponse,
+  IssueDraftPrefill,
+  MemoFileLink,
+  MemoIssueLink,
+  MemoNote,
   SyncResponse,
   TabId,
   WorkspacePresetResponse,
@@ -39,6 +44,7 @@ import type {
   WorkspacesListResponse,
 } from '@/types';
 import { extractIssueNumberFromBranch } from '../../../../src/issue-links.mjs';
+import { formatMemoIssueDraft } from '../../../../src/memo-links.mjs';
 import { computeSyncPollDelayMs, SYNC_BASE_INTERVAL_MS } from '../../../../src/sync-schedule.mjs';
 
 // The memo editor pulls in CodeMirror; load it only once the memo tab is first opened.
@@ -108,7 +114,8 @@ export function App() {
   const [issueModalState, setIssueModalState] = useState<{
     open: boolean;
     issue: GitHubIssue | null;
-  }>({ open: false, issue: null });
+    draft?: IssueDraftPrefill | null;
+  }>({ open: false, issue: null, draft: null });
   const [closeModalState, setCloseModalState] = useState<{
     open: boolean;
     issueNumber: number | null;
@@ -125,6 +132,7 @@ export function App() {
   );
   const [paletteOpen, setPaletteOpen] = useState(false);
   const [recentFiles, setRecentFiles] = useState<string[]>([]);
+  const [activeFilePath, setActiveFilePath] = useState<string | null>(null);
   const [fileOpenRequest, setFileOpenRequest] = useState<FileOpenRequest | null>(null);
   const [memoOpenRequest, setMemoOpenRequest] = useState<{ id: string; seq: number } | null>(null);
   const openFileReqSeqRef = useRef(0);
@@ -160,6 +168,7 @@ export function App() {
   const files = useFileTree(showToast);
   const graph = useGitGraph(showToast);
   const issues = useIssues(showToast);
+  const memos = useMemos();
   const { repoPath, git, subRepos, activeSubRepo, activeGitTargetPath, effectiveGit } = target;
   const { repoPathRef, activeGitTargetPathRef, effectiveGitRef } = target;
 
@@ -989,6 +998,149 @@ export function App() {
     setRecentFiles((prev) => [path, ...prev.filter((p) => p !== path)].slice(0, 8));
   }, []);
 
+  const openMemoById = useCallback(
+    (memoId: string) => {
+      memos.selectNote(memoId);
+      setActiveTab('memo');
+      memoOpenReqSeqRef.current += 1;
+      setMemoOpenRequest({ id: memoId, seq: memoOpenReqSeqRef.current });
+    },
+    [memos.selectNote, setActiveTab],
+  );
+
+  const handleCreateMemoForFile = useCallback(
+    (filePath: string) => {
+      const root = repoPathRef.current;
+      if (!root) return;
+      const baseName = filePath.split('/').filter(Boolean).pop() || filePath;
+      const created = memos.addNote({
+        title: `${baseName} 메모`,
+        links: { files: [{ repoPath: root, path: filePath }] },
+      });
+      setActiveTab('memo');
+      memoOpenReqSeqRef.current += 1;
+      setMemoOpenRequest({ id: created.id, seq: memoOpenReqSeqRef.current });
+      showToast(`파일에 연결된 메모를 만들었습니다: ${baseName}`);
+    },
+    [memos.addNote, repoPathRef, setActiveTab, showToast],
+  );
+
+  const handleLinkExistingMemoToFile = useCallback(
+    (memoId: string, filePath: string) => {
+      const root = repoPathRef.current;
+      if (!root) return;
+      memos.linkFile(memoId, { repoPath: root, path: filePath });
+      showToast(`메모에 파일을 연결했습니다: ${filePath}`);
+    },
+    [memos.linkFile, repoPathRef, showToast],
+  );
+
+  const handleUnlinkMemoFromFile = useCallback(
+    (memoId: string, filePath: string) => {
+      const root = repoPathRef.current;
+      if (!root) return;
+      memos.unlinkFile(memoId, { repoPath: root, path: filePath });
+    },
+    [memos.unlinkFile, repoPathRef],
+  );
+
+  const handleCreateMemoForIssue = useCallback(
+    (issue: GitHubIssue) => {
+      const gitTarget = activeGitTargetPathRef.current;
+      const slug = effectiveGitRef.current?.remoteSlug ?? null;
+      const created = memos.addNote({
+        title: `#${issue.number} 메모`,
+        links: {
+          issues: [
+            {
+              number: issue.number,
+              repoPath: gitTarget,
+              remoteSlug: slug,
+              titleSnapshot: issue.title,
+            },
+          ],
+        },
+      });
+      setActiveTab('memo');
+      memoOpenReqSeqRef.current += 1;
+      setMemoOpenRequest({ id: created.id, seq: memoOpenReqSeqRef.current });
+      showToast(`#${issue.number} 이슈에 연결된 메모를 만들었습니다.`);
+    },
+    [activeGitTargetPathRef, effectiveGitRef, memos.addNote, setActiveTab, showToast],
+  );
+
+  const handleLinkExistingMemoToIssue = useCallback(
+    (memoId: string, issue: GitHubIssue) => {
+      memos.linkIssue(memoId, {
+        number: issue.number,
+        repoPath: activeGitTargetPathRef.current,
+        remoteSlug: effectiveGitRef.current?.remoteSlug ?? null,
+        titleSnapshot: issue.title,
+      });
+      showToast(`메모에 #${issue.number} 이슈를 연결했습니다.`);
+    },
+    [activeGitTargetPathRef, effectiveGitRef, memos.linkIssue, showToast],
+  );
+
+  const handleUnlinkMemoFromIssue = useCallback(
+    (memoId: string, issueNumber: number) => {
+      memos.unlinkIssue(memoId, {
+        number: issueNumber,
+        repoPath: activeGitTargetPathRef.current,
+        remoteSlug: effectiveGitRef.current?.remoteSlug ?? null,
+      });
+    },
+    [activeGitTargetPathRef, effectiveGitRef, memos.unlinkIssue],
+  );
+
+  const handlePromoteMemoToIssue = useCallback(
+    (note: MemoNote) => {
+      const draft = formatMemoIssueDraft(note);
+      setIssueModalState({ open: true, issue: null, draft });
+      void issues.ensureLabels(activeGitTargetPathRef.current);
+    },
+    [activeGitTargetPathRef, issues.ensureLabels],
+  );
+
+  const handleJumpToFileFromMemo = useCallback(
+    (link: MemoFileLink, exists: boolean) => {
+      const curRoot = (repoPathRef.current || '').replace(/\/+$/, '');
+      const linkRoot = link.repoPath.replace(/\/+$/, '');
+      if (linkRoot && curRoot && linkRoot !== curRoot) {
+        const folder = linkRoot.split('/').filter(Boolean).pop() || linkRoot;
+        showToast(`다른 워크스페이스(${folder})의 파일입니다: ${link.path}`, true);
+        return;
+      }
+      if (!exists) {
+        const isGitDeleted = Boolean(
+          files.fileTree?.changedFiles?.some((f) => f.path === link.path && f.status === 'D'),
+        );
+        if (isGitDeleted) {
+          setActiveTab('files');
+          openFileReqSeqRef.current += 1;
+          setFileOpenRequest({ path: link.path, viewMode: 'diff', seq: openFileReqSeqRef.current });
+          return;
+        }
+        showToast(`파일을 찾을 수 없습니다 (삭제되었거나 이동됨): ${link.path}`, true);
+        return;
+      }
+      setActiveTab('files');
+      openFileReqSeqRef.current += 1;
+      setFileOpenRequest({ path: link.path, seq: openFileReqSeqRef.current });
+    },
+    [files.fileTree?.changedFiles, repoPathRef, setActiveTab, showToast],
+  );
+
+  const handleJumpToIssueFromMemo = (link: MemoIssueLink) => {
+    const curSlug = effectiveGitRef.current?.remoteSlug?.toLowerCase() || '';
+    const linkSlug = link.remoteSlug?.toLowerCase() || '';
+    if (linkSlug && curSlug && linkSlug !== curSlug) {
+      showToast(`다른 저장소(${link.remoteSlug})의 이슈 #${link.number}입니다.`, true);
+      return;
+    }
+    void openIssueDetail(link.number);
+  };
+
   // Global Cmd+K / Ctrl+K shortcut to toggle the quick-jump command palette.
   useEffect(() => {
     const onKeyDown = (ev: KeyboardEvent) => {
@@ -1238,6 +1390,12 @@ export function App() {
             onChangeScope={handleChangeScope}
             onToggleHideTests={handleToggleHideTests}
             onChangeAiDeliveryMode={handleChangeAiDeliveryMode}
+            memos={memos.notes}
+            onActiveFileChange={setActiveFilePath}
+            onOpenMemo={openMemoById}
+            onCreateMemoForFile={handleCreateMemoForFile}
+            onLinkExistingMemoToFile={handleLinkExistingMemoToFile}
+            onUnlinkMemoFromFile={handleUnlinkMemoFromFile}
             onFileOpened={handleFileOpened}
             onJumpToIssue={jumpToIssueFromFile}
             onJumpToCommit={jumpToCommit}
@@ -1271,15 +1429,21 @@ export function App() {
               gitLinks={issues.gitLinks}
               selectedDetail={issues.selectedDetail}
               detailLoading={issues.detailLoading}
+              remoteSlug={effectiveGit?.remoteSlug ?? null}
+              memos={memos.notes}
+              onOpenMemo={openMemoById}
+              onCreateLinkedMemoForIssue={handleCreateMemoForIssue}
+              onLinkExistingMemoToIssue={handleLinkExistingMemoToIssue}
+              onUnlinkMemoFromIssue={handleUnlinkMemoFromIssue}
               onViewChange={issues.setView}
               onSearchChange={issues.setSearch}
               onSelectIssue={(num) => void openIssueDetail(num)}
               onOpenCreateIssue={() => {
-                setIssueModalState({ open: true, issue: null });
+                setIssueModalState({ open: true, issue: null, draft: null });
                 void issues.ensureLabels(activeGitTargetPathRef.current);
               }}
               onOpenEditIssue={(issue) => {
-                setIssueModalState({ open: true, issue });
+                setIssueModalState({ open: true, issue, draft: null });
                 void issues.ensureLabels(activeGitTargetPathRef.current);
               }}
               onOpenCloseIssue={(num) => setCloseModalState({ open: true, issueNumber: num })}
@@ -1361,7 +1525,39 @@ export function App() {
         >
           {mountedTabs.memo ? (
             <Suspense fallback={<LazyPaneFallback />}>
-              <MemoTab onNotify={showToast} requestedMemoId={memoOpenRequest} />
+              <MemoTab
+                notes={memos.notes}
+                activeId={memos.activeId}
+                loading={memos.loading}
+                saveStatus={memos.saveStatus}
+                onSelectNote={memos.selectNote}
+                onUpdateContent={memos.updateContent}
+                onAddNote={() => memos.addNote()}
+                onRenameNote={memos.renameNote}
+                onDeleteNote={memos.deleteNote}
+                onTogglePin={memos.togglePin}
+                onLinkFile={memos.linkFile}
+                onUnlinkFile={memos.unlinkFile}
+                onLinkIssue={memos.linkIssue}
+                onUnlinkIssue={memos.unlinkIssue}
+                repoPath={repoPath}
+                activeFilePath={activeFilePath}
+                remoteSlug={effectiveGit?.remoteSlug ?? null}
+                canJumpToIssue={canJumpToIssue}
+                branchIssueNumber={branchIssueNumber}
+                issues={issues.issues}
+                issuesLoaded={issuesLoaded}
+                onEnsureIssuesLoaded={() => {
+                  if (activeGitTargetPathRef.current && targetHasIssues()) {
+                    issues.ensureLoaded(activeGitTargetPathRef.current);
+                  }
+                }}
+                onPromoteToIssue={handlePromoteMemoToIssue}
+                onJumpToFile={handleJumpToFileFromMemo}
+                onJumpToIssue={handleJumpToIssueFromMemo}
+                onNotify={showToast}
+                requestedMemoId={memoOpenRequest}
+              />
             </Suspense>
           ) : null}
         </TabsContent>
@@ -1370,13 +1566,17 @@ export function App() {
       <IssueModal
         open={issueModalState.open}
         issue={issueModalState.issue}
+        draft={issueModalState.draft}
         availableLabels={issues.labels}
         labelsLoading={issues.labelsLoading}
-        onOpenChange={(open) => setIssueModalState((prev) => ({ ...prev, open }))}
+        onOpenChange={(open) =>
+          setIssueModalState((prev) => ({ ...prev, open, ...(open ? {} : { draft: null }) }))
+        }
         onSubmit={async ({ title, body, labels }) => {
           const gitTarget = activeGitTargetPathRef.current;
           if (!gitTarget) return;
           const editing = issueModalState.issue;
+          const sourceMemoId = issueModalState.draft?.sourceMemoId ?? null;
           if (!editing) {
             try {
               const res = await apiFetch<{ issue?: GitHubIssue }>('/api/issues', {
@@ -1391,11 +1591,21 @@ export function App() {
               if (res.issue?.number) {
                 issues.rememberDetail(gitTarget, res.issue.number, res.issue);
                 issues.setSelectedDetail(res.issue);
+                if (sourceMemoId) {
+                  memos.linkIssue(sourceMemoId, {
+                    number: res.issue.number,
+                    repoPath: gitTarget,
+                    remoteSlug: effectiveGitRef.current?.remoteSlug ?? null,
+                    titleSnapshot: res.issue.title || title,
+                  });
+                }
               }
               await issues.refreshList(gitTarget, { force: true });
               showToast(
                 res.issue?.number
-                  ? `#${res.issue.number} 새 이슈를 등록했습니다.`
+                  ? sourceMemoId
+                    ? `#${res.issue.number} 이슈를 등록하고 원본 메모에 연결했습니다.`
+                    : `#${res.issue.number} 새 이슈를 등록했습니다.`
                   : '새 이슈를 등록했습니다.',
               );
             } catch (err) {
@@ -1502,6 +1712,7 @@ export function App() {
         recentFiles={recentFiles}
         issues={issues.issues}
         issuesLoaded={issuesLoaded}
+        memos={memos.notes}
         onEnsureIssuesLoaded={() => {
           if (activeGitTargetPathRef.current && targetHasIssues()) {
             issues.ensureLoaded(activeGitTargetPathRef.current);
@@ -1520,11 +1731,7 @@ export function App() {
           });
         }}
         onSelectIssue={(num) => void openIssueDetail(num)}
-        onSelectMemo={(memoId) => {
-          setActiveTab('memo');
-          memoOpenReqSeqRef.current += 1;
-          setMemoOpenRequest({ id: memoId, seq: memoOpenReqSeqRef.current });
-        }}
+        onSelectMemo={(memoId) => openMemoById(memoId)}
         onSelectCommit={(sha) => jumpToCommit(sha)}
       />
     </div>

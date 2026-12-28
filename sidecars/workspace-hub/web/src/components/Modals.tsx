@@ -9,7 +9,7 @@ import {
 } from '@/components/ui/dialog';
 import { Input } from '@/components/ui/input';
 import { Textarea } from '@/components/ui/textarea';
-import type { GitHubIssue, GitHubLabel } from '@/types';
+import type { GitHubIssue, GitHubLabel, IssueDraftPrefill } from '@/types';
 import {
   applyIssueTitlePrefix,
   DEFAULT_NEW_ISSUE_BODY,
@@ -27,6 +27,7 @@ import {
 interface IssueModalProps {
   open: boolean;
   issue: GitHubIssue | null;
+  draft?: IssueDraftPrefill | null;
   availableLabels?: GitHubLabel[];
   labelsLoading?: boolean;
   onOpenChange: (open: boolean) => void;
@@ -38,6 +39,7 @@ const VALID_HEX_COLOR_RE = /^[0-9a-fA-F]{6}$/;
 export function IssueModal({
   open,
   issue,
+  draft = null,
   availableLabels = [],
   labelsLoading = false,
   onOpenChange,
@@ -64,6 +66,20 @@ export function IssueModal({
       setLabelsText((issue.labels || []).map((l) => l.name).join(', '));
       return;
     }
+    if (draft) {
+      setTitle(draft.title || DEFAULT_NEW_ISSUE_TITLE);
+      setBody(draft.body || DEFAULT_NEW_ISSUE_BODY);
+      setLabelsText((draft.labels || []).join(', '));
+      requestAnimationFrame(() => {
+        const el = titleInputRef.current;
+        if (el) {
+          el.focus();
+          const len = (draft.title || DEFAULT_NEW_ISSUE_TITLE).length;
+          el.setSelectionRange(len, len);
+        }
+      });
+      return;
+    }
     setTitle(DEFAULT_NEW_ISSUE_TITLE);
     setBody(DEFAULT_NEW_ISSUE_BODY);
     setLabelsText('');
@@ -74,7 +90,7 @@ export function IssueModal({
         el.setSelectionRange(DEFAULT_NEW_ISSUE_TITLE.length, DEFAULT_NEW_ISSUE_TITLE.length);
       }
     });
-  }, [open, issue]);
+  }, [open, issue, draft]);
 
   const activePrefix = detectIssueTitlePrefix(title);
   const selectedLabels = useMemo(() => parseLabelsCsv(labelsText), [labelsText]);
@@ -85,6 +101,11 @@ export function IssueModal({
       <DialogContent className="w-[min(480px,calc(100vw-24px))]">
         <DialogHeader>
           <DialogTitle>{isCreate ? '새 이슈 등록' : `이슈 #${issue.number} 수정`}</DialogTitle>
+          {isCreate && draft?.sourceMemoId ? (
+            <p className="text-[11px] text-[var(--ui-primary)]">
+              메모에서 초안을 불러왔습니다. 등록 전 제목·본문을 자유롭게 편집해 주세요.
+            </p>
+          ) : null}
         </DialogHeader>
         <form
           className="space-y-3"

@@ -6,6 +6,7 @@ import {
   FolderPlus,
   GitCompare,
   MessageSquarePlus,
+  StickyNote,
 } from 'lucide-react';
 import { ContextMenu, MenuItem, MenuSeparator } from '@/components/ui/context-menu';
 import { attachAndNotify, copyAndNotify, openNativeTabAndNotify } from '@/lib/notify';
@@ -45,6 +46,7 @@ interface FileContextMenuProps {
   onRevealInTree: (path: string) => void;
   /** Start creating a file or folder inside `parentDir` ('' = workspace root). */
   onNewEntry?: (kind: NewEntryKind, parentDir: string) => void;
+  onCreateMemoForFile?: (relPath: string) => void;
   onNotify: (msg: string, isError?: boolean) => void;
 }
 
@@ -59,6 +61,7 @@ export function FileContextMenu({
   onCompareFiles,
   onRevealInTree,
   onNewEntry,
+  onCreateMemoForFile,
   onNotify,
 }: FileContextMenuProps) {
   if (contextMenu.selection && contextMenu.selection.length > 1) {
@@ -160,6 +163,18 @@ export function FileContextMenu({
           >
             컨텍스트로 첨부
           </MenuItem>
+          {contextMenu.type === 'file' && onCreateMemoForFile ? (
+            <MenuItem
+              icon={<StickyNote className="h-3.5 w-3.5 text-[var(--ui-warn)]" />}
+              onSelect={() => {
+                const targetPath = contextMenu.path;
+                onClose();
+                onCreateMemoForFile(targetPath);
+              }}
+            >
+              이 파일에 메모 작성
+            </MenuItem>
+          ) : null}
           <MenuSeparator />
         </>
       ) : null}

@@ -3807,4 +3807,131 @@ describe('sidecar HTTP + SSE server', () => {
       rmSync(pRepoDir, { recursive: true, force: true });
     }
   });
+
+  it('persists optional memo pinned/links fields, keeps legacy memos compatible, and checks linked file existence', async () => {
+    const mDataDir = mkdtempSync(join(tmpdir(), 'sidecar-memo-links-data-'));
+    const mRepoDir = realpathSync(mkdtempSync(join(tmpdir(), 'sidecar-memo-links-repo-')));
+    writeFileSync(join(mRepoDir, 'exists.txt'), 'hello\n');
+    const mServer = createSidecarServer({
+      port: 0,
+      token,
+      dataDir: mDataDir,
+      watchGit: false,
+      git: {
+        resolveGitRepo: async () => ({
+          isGitRepo: true,
+          repoPath: mRepoDir,
+          branch: 'main',
+          headSha: 'abc',
+          shortSha: 'abc',
+          isMerge: false,
+          dirtyCount: 0,
+          remoteSlug: 'owner/demo',
+        }),
+      },
+      github: {},
+    });
+    const { port: mPort } = await mServer.start();
+    const mBase = `http://127.0.0.1:${mPort}`;
+    const headers = { 'X-Sidecar-Token': token, 'Content-Type': 'application/json' };
+
+    try {
+      // Seed legacy memos.json without pinned or links fields
+      writeFileSync(
+        join(mDataDir, 'memos.json'),
+        JSON.stringify({
+          activeId: 'legacy-1',
+          notes: [
+            {
+              id: 'legacy-1',
+              title: '구버전 메모',
+              content: '링크 없음',
+              updatedAt: '2026-12-20T00:00:00.000Z',
+            },
+          ],
+        }),
+      );
+      const legacyRes = await (await fetch(`${mBase}/api/memos`, { headers })).json();
+      assert.equal(legacyRes.notes[0].id, 'legacy-1');
+      assert.equal(legacyRes.notes[0].pinned, undefined);
+      assert.equal(legacyRes.notes[0].links, undefined);
+
+      // Invalid traversal link path rejected with 400
+      const badLink = await fetch(`${mBase}/api/memos`, {
+        method: 'PUT',
+        headers,
+        body: JSON.stringify({
+          activeId: 'm-1',
+          notes: [
+            {
+              id: 'm-1',
+              title: 'Bad',
+              content: '',
+              links: { files: [{ repoPath: mRepoDir, path: '../secret' }] },
+            },
+          ],
+        }),
+      });
+      assert.equal(badLink.status, 400);
+
+      // Valid pinned + linked memo saved and read back
+      const saveRes = await fetch(`${mBase}/api/memos`, {
+        method: 'PUT',
+        headers,
+        body: JSON.stringify({
+          activeId: 'm-1',
+          notes: [
+            {
+              id: 'm-1',
+              title: '연결 메모',
+              content: '내용',
+              pinned: true,
+              links: {
+                files: [
+                  { repoPath: mRepoDir, path: 'exists.txt' },
+                  { repoPath: mRepoDir, path: 'deleted.txt' },
+                ],
+                issues: [{ number: 16, repoPath: mRepoDir, remoteSlug: 'owner/demo' }],
+              },
+            },
+            {
+              id: 'm-2',
+              title: '일반 메모',
+              content: 'plain',
+              pinned: false,
+              links: { files: [], issues: [] },
+            },
+          ],
+        }),
+      });
+      assert.equal(saveRes.status, 200);
+      const saved = await saveRes.json();
+      assert.equal(saved.notes[0].pinned, true);
+      assert.equal(saved.notes[0].links.files.length, 2);
+      assert.equal(saved.notes[0].links.issues[0].number, 16);
+      assert.equal('pinned' in saved.notes[1], false);
+      assert.equal('links' in saved.notes[1], false);
+
+      // Batch existence check distinguishes existing vs missing vs traversal paths
+      const existsRes = await (
+        await fetch(`${mBase}/api/files/check-exists`, {
+          method: 'POST',
+          headers,
+          body: JSON.stringify({
+            repoPath: mRepoDir,
+            paths: ['exists.txt', 'deleted.txt', '../escape.txt'],
+          }),
+        })
+      ).json();
+      assert.deepEqual(existsRes.exists, {
+        'exists.txt': true,
+        'deleted.txt': false,
+        '../escape.txt': false,
+      });
+    } finally {
+      await mServer.stop();
+      rmSync(mDataDir, { recursive: true, force: true });
+      rmSync(mRepoDir, { recursive: true, force: true });
+    }
+  });
 });

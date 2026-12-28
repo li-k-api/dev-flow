@@ -22,7 +22,6 @@ import type {
   GitGraphResponse,
   GitHubIssue,
   MemoNote,
-  MemosState,
 } from '@/types';
 
 type PaletteCategory = 'all' | 'files' | 'content' | 'issues' | 'memos' | 'commits' | 'actions';
@@ -113,6 +112,7 @@ interface CommandPaletteProps {
   recentFiles: string[];
   issues: GitHubIssue[];
   issuesLoaded: boolean;
+  memos: MemoNote[];
   onEnsureIssuesLoaded: () => void;
   commits: GitGraphCommit[];
   quickActions?: PaletteQuickAction[];
@@ -159,6 +159,7 @@ export function CommandPalette({
   recentFiles,
   issues,
   issuesLoaded,
+  memos,
   onEnsureIssuesLoaded,
   commits,
   quickActions = [],
@@ -179,7 +180,6 @@ export function CommandPalette({
   const [contentLoading, setContentLoading] = useState(false);
   const [contentTruncated, setContentTruncated] = useState(false);
 
-  const [memos, setMemos] = useState<MemoNote[]>([]);
   const [fetchedCommits, setFetchedCommits] = useState<GitGraphCommit[]>([]);
 
   const inputRef = useRef<HTMLInputElement | null>(null);
@@ -206,16 +206,6 @@ export function CommandPalette({
     }
 
     let cancelled = false;
-    void apiFetch<MemosState>('/api/memos')
-      .then((data) => {
-        if (!cancelled && Array.isArray(data.notes)) {
-          setMemos(data.notes);
-        }
-      })
-      .catch(() => {
-        // Ignore transient memo fetch error
-      });
-
     if (isGitRepo && gitRepoPath && commits.length === 0) {
       const qs = new URLSearchParams({ repoPath: gitRepoPath, scope: 'all', limit: '50' });
       void apiFetch<GitGraphResponse>(`/api/git/graph?${qs.toString()}`)
@@ -450,22 +440,38 @@ export function CommandPalette({
       const matched = memos
         .filter((m) => {
           if (!queryLower) return true;
-          return (
-            m.title.toLowerCase().includes(queryLower) ||
-            m.content.toLowerCase().includes(queryLower)
-          );
+          if (m.title.toLowerCase().includes(queryLower)) return true;
+          if (m.content.toLowerCase().includes(queryLower)) return true;
+          if ((m.links?.files || []).some((fl) => fl.path.toLowerCase().includes(queryLower))) {
+            return true;
+          }
+          if (
+            (m.links?.issues || []).some(
+              (il) =>
+                `#${il.number}`.includes(queryLower) ||
+                String(il.number).includes(queryLower) ||
+                (il.titleSnapshot || '').toLowerCase().includes(queryLower),
+            )
+          ) {
+            return true;
+          }
+          return false;
         })
         .slice(0, category === 'memos' ? 20 : 5);
       if (matched.length > 0) {
         out.push({
           category: 'memos',
-          items: matched.map((m) => ({
-            id: `memo:${m.id}`,
-            category: 'memos',
-            title: m.title,
-            subtitle: makeMemoSnippet(m.content, trimmedQuery),
-            memoId: m.id,
-          })),
+          items: matched.map((m) => {
+            const linkCount = (m.links?.files?.length ?? 0) + (m.links?.issues?.length ?? 0);
+            const prefix = `${m.pinned ? '고정 · ' : ''}${linkCount > 0 ? `연결 ${linkCount} · ` : ''}`;
+            return {
+              id: `memo:${m.id}`,
+              category: 'memos',
+              title: m.title,
+              subtitle: `${prefix}${makeMemoSnippet(m.content, trimmedQuery)}`,
+              memoId: m.id,
+            };
+          }),
         });
       }
     }

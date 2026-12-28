@@ -497,11 +497,37 @@ export interface FileSaveResponse {
   contentHash: string;
 }
 
+export interface MemoFileLink {
+  repoPath: string;
+  path: string;
+}
+
+export interface MemoIssueLink {
+  number: number;
+  repoPath?: string | null;
+  remoteSlug?: string | null;
+  titleSnapshot?: string | null;
+}
+
+export interface MemoLinks {
+  files?: MemoFileLink[];
+  issues?: MemoIssueLink[];
+}
+
 export interface MemoNote {
   id: string;
   title: string;
   content: string;
   updatedAt: string;
+  pinned?: boolean;
+  links?: MemoLinks;
+}
+
+export interface IssueDraftPrefill {
+  title: string;
+  body: string;
+  labels?: string[];
+  sourceMemoId?: string | null;
 }
 
 export interface MemosState {

@@ -11,18 +11,22 @@ import {
   Loader2,
   MessageSquarePlus,
   Pencil,
+  Pin,
   Plus,
   Search,
   Sparkles,
+  StickyNote,
   Tag,
+  X,
 } from 'lucide-react';
-import { useEffect, useMemo, useState } from 'react';
+import { useEffect, useMemo, useRef, useState } from 'react';
 import { SubRepoSelector } from '@/components/SubRepoSelector';
 import { Button } from '@/components/ui/button';
 import { Collapsible, CollapsibleContent, CollapsibleTrigger } from '@/components/ui/collapsible';
 import { Input } from '@/components/ui/input';
 import { Textarea } from '@/components/ui/textarea';
 import { handleMarkdownCodeCopyClick } from '@/lib/preview-interactions';
+import { useDismiss } from '@/lib/use-dismiss';
 import { useScrollMemory } from '@/lib/use-scroll-memory';
 import { formatShortTime, safeExternalUrl } from '@/lib/utils';
 import type {
@@ -31,9 +35,11 @@ import type {
   IssueGitLink,
   IssueGitLinksResponse,
   IssueViewMode,
+  MemoNote,
   SubRepoInfo,
 } from '@/types';
 import { buildIssueTimeline, groupIssuesByRelease } from '../../../../../src/issue-links.mjs';
+import { findMemosForIssue } from '../../../../../src/memo-links.mjs';
 import { renderMarkdownToSafeHtml } from '../../../../../src/preview-parsers.mjs';
 
 interface IssuesTabProps {
@@ -54,6 +60,12 @@ interface IssuesTabProps {
   gitLinks: IssueGitLinksResponse | null;
   selectedDetail: GitHubIssue | null;
   detailLoading?: boolean;
+  remoteSlug?: string | null;
+  memos?: MemoNote[];
+  onOpenMemo?: (memoId: string) => void;
+  onCreateLinkedMemoForIssue?: (issue: GitHubIssue) => void;
+  onLinkExistingMemoToIssue?: (memoId: string, issue: GitHubIssue) => void;
+  onUnlinkMemoFromIssue?: (memoId: string, issueNumber: number) => void;
   onViewChange: (next: IssueViewMode) => void;
   onSearchChange: (q: string) => void;
   onSelectIssue: (num: number | null) => void;
@@ -74,6 +86,7 @@ interface IssueRowProps {
   gitBranch: string | null;
   link: IssueGitLink | null;
   driveLink: IssueDriveLinkInfo | null;
+  memoCount?: number;
   showReleaseBadge: boolean;
   onSelectIssue: (num: number) => void;
   onJumpToIssueCommits: (issueNumber: number) => void;
@@ -85,6 +98,7 @@ function IssueRow({
   gitBranch,
   link,
   driveLink,
+  memoCount = 0,
   showReleaseBadge,
   onSelectIssue,
   onJumpToIssueCommits,
@@ -161,6 +175,15 @@ function IssueRow({
                 {driveLink.completed ? 'Drive 완료' : 'Drive'}
               </span>
             ) : null}
+            {memoCount > 0 ? (
+              <span
+                className="inline-flex items-center gap-0.5 rounded border border-[var(--ui-border-strong)] bg-[var(--ui-subtle)] px-1.5 py-[0.5px] text-[10.5px] font-medium text-[var(--ui-soft)]"
+                title={`연결된 메모 ${memoCount}개`}
+              >
+                <StickyNote className="h-2.5 w-2.5 shrink-0 text-[var(--ui-warn)]" />
+                메모 {memoCount}
+              </span>
+            ) : null}
             {showReleaseBadge && link?.releaseTag ? (
               <span className="inline-flex items-center gap-0.5 rounded border border-[color-mix(in_srgb,var(--ui-warn)_35%,transparent)] bg-[color-mix(in_srgb,var(--ui-warn)_10%,transparent)] px-1.5 py-[0.5px] font-mono-code text-[10.5px] font-medium text-[var(--ui-warn)]">
                 <Tag className="h-2.5 w-2.5" />
@@ -214,6 +237,12 @@ export function IssuesTab({
   gitLinks,
   selectedDetail,
   detailLoading = false,
+  remoteSlug = null,
+  memos = [],
+  onOpenMemo,
+  onCreateLinkedMemoForIssue,
+  onLinkExistingMemoToIssue,
+  onUnlinkMemoFromIssue,
   onViewChange,
   onSearchChange,
   onSelectIssue,
@@ -231,6 +260,9 @@ export function IssuesTab({
   const [submittingComment, setSubmittingComment] = useState(false);
   const [sectionOpen, setSectionOpen] = useState<Record<string, boolean>>({});
   const [showAllTimeline, setShowAllTimeline] = useState(false);
+  const [memoMenuOpen, setMemoMenuOpen] = useState(false);
+  const memoMenuRef = useRef<HTMLDivElement | null>(null);
+  useDismiss(memoMenuOpen, memoMenuRef, () => setMemoMenuOpen(false));
   // List and detail scroll separately; the list stays mounted (hidden) under an open issue.
   const listScroll = useScrollMemory(
     `issues:${repoPath ?? ''}:${issueView}`,
@@ -249,7 +281,11 @@ export function IssuesTab({
   const selectedIssueNumber = selectedDetail?.number;
   useEffect(() => {
     setShowAllTimeline(false);
+    setMemoMenuOpen(false);
   }, [selectedIssueNumber]);
+
+  const getLinkedMemosForIssue = (num: number) =>
+    findMemosForIssue(memos, { repoPath, remoteSlug, issueNumber: num });
 
   useEffect(() => {
     const detailContainer = detailScroll.ref.current;
@@ -356,7 +392,12 @@ export function IssuesTab({
       driveLink,
     });
     const visibleTimeline = showAllTimeline ? timeline : timeline.slice(0, 8);
-    const hasAnyLink = linkedBranches.length > 0 || Boolean(driveLink) || timeline.length > 0;
+    const linkedMemos = getLinkedMemosForIssue(selectedDetail.number);
+    const hasAnyLink =
+      linkedBranches.length > 0 ||
+      Boolean(driveLink) ||
+      timeline.length > 0 ||
+      linkedMemos.length > 0;
 
     return (
       <div className="flex flex-col">
@@ -501,6 +542,120 @@ export function IssuesTab({
                 </button>
               ) : null}
             </div>
+
+            {onCreateLinkedMemoForIssue ? (
+              <div className="space-y-1.5">
+                <div className="flex items-center justify-between gap-2">
+                  <span className="inline-flex items-center gap-1 text-[11px] font-medium text-[var(--ui-muted)]">
+                    <StickyNote className="h-3 w-3 text-[var(--ui-warn)]" />
+                    연결된 메모 ({linkedMemos.length})
+                  </span>
+                  <div ref={memoMenuRef} className="relative">
+                    <button
+                      type="button"
+                      aria-expanded={memoMenuOpen}
+                      onClick={() => setMemoMenuOpen((prev) => !prev)}
+                      className="inline-flex items-center gap-1 rounded border border-[var(--ui-border-strong)] bg-[var(--ui-card)] px-2 py-0.5 text-[11px] font-medium text-[var(--ui-soft)] hover:bg-[var(--ui-hover)] hover:text-[var(--ui-fg)] cursor-pointer"
+                    >
+                      <Plus className="h-3 w-3" />
+                      메모 연결
+                    </button>
+                    {memoMenuOpen ? (
+                      <div
+                        role="dialog"
+                        aria-label="이슈 메모 연결"
+                        className="absolute right-0 top-full z-40 mt-1 w-60 rounded-lg border border-[var(--ui-border-strong)] bg-[var(--ui-card)] p-2 text-xs shadow-lg space-y-1.5"
+                      >
+                        <button
+                          type="button"
+                          onClick={() => {
+                            setMemoMenuOpen(false);
+                            onCreateLinkedMemoForIssue(selectedDetail);
+                          }}
+                          className="flex w-full items-center gap-1.5 rounded border border-[color-mix(in_srgb,var(--ui-primary)_35%,transparent)] bg-[var(--ui-accent-soft)] px-2 py-1.5 text-left text-[11.5px] font-medium text-[var(--ui-primary)] hover:brightness-105 cursor-pointer"
+                        >
+                          <Plus className="h-3.5 w-3.5 shrink-0" />이 이슈로 새 메모 작성
+                        </button>
+                        {onLinkExistingMemoToIssue && memos.length > 0 ? (
+                          <div className="max-h-40 space-y-0.5 overflow-y-auto border-t border-[var(--ui-border)] pt-1.5">
+                            <div className="px-1 text-[10.5px] font-medium text-[var(--ui-muted)]">
+                              기존 메모 연결
+                            </div>
+                            {memos.map((m) => {
+                              const alreadyLinked = linkedMemos.some((lm) => lm.id === m.id);
+                              return (
+                                <button
+                                  key={m.id}
+                                  type="button"
+                                  disabled={alreadyLinked}
+                                  onClick={() => {
+                                    setMemoMenuOpen(false);
+                                    onLinkExistingMemoToIssue(m.id, selectedDetail);
+                                  }}
+                                  className="flex w-full items-center gap-1.5 rounded px-2 py-1 text-left text-[11.5px] hover:bg-[var(--ui-hover)] disabled:opacity-50 cursor-pointer disabled:cursor-default"
+                                >
+                                  {m.pinned ? (
+                                    <Pin className="h-3 w-3 shrink-0 text-[var(--ui-primary)]" />
+                                  ) : (
+                                    <StickyNote className="h-3 w-3 shrink-0 text-[var(--ui-muted)]" />
+                                  )}
+                                  <span className="truncate flex-1">{m.title}</span>
+                                  {alreadyLinked ? (
+                                    <span className="shrink-0 text-[10px] text-[var(--ui-primary)]">
+                                      연결됨
+                                    </span>
+                                  ) : null}
+                                </button>
+                              );
+                            })}
+                          </div>
+                        ) : null}
+                      </div>
+                    ) : null}
+                  </div>
+                </div>
+                {linkedMemos.length > 0 ? (
+                  <ul className="divide-y divide-[var(--ui-border)] overflow-hidden rounded-md border border-[var(--ui-border)] bg-[var(--ui-card)]">
+                    {linkedMemos.map((m) => {
+                      const snippet = m.content.replace(/\s+/g, ' ').trim();
+                      return (
+                        <li key={m.id} className="flex items-center gap-1.5 px-2.5 py-1.5 text-xs">
+                          <button
+                            type="button"
+                            onClick={() => onOpenMemo?.(m.id)}
+                            className="flex min-w-0 flex-1 items-center gap-1.5 text-left hover:text-[var(--ui-primary)] cursor-pointer"
+                          >
+                            {m.pinned ? (
+                              <Pin className="h-3 w-3 shrink-0 text-[var(--ui-primary)]" />
+                            ) : (
+                              <StickyNote className="h-3 w-3 shrink-0 text-[var(--ui-warn)]" />
+                            )}
+                            <span className="shrink-0 font-medium text-[var(--ui-fg)]">
+                              {m.title}
+                            </span>
+                            {snippet ? (
+                              <span className="truncate text-[11px] text-[var(--ui-muted)]">
+                                {snippet}
+                              </span>
+                            ) : null}
+                          </button>
+                          {onUnlinkMemoFromIssue ? (
+                            <button
+                              type="button"
+                              aria-label={`${m.title} 연결 해제`}
+                              onClick={() => onUnlinkMemoFromIssue(m.id, selectedDetail.number)}
+                              className="rounded p-1 text-[var(--ui-muted)] hover:bg-[var(--ui-hover)] hover:text-[var(--ui-bad)] cursor-pointer"
+                            >
+                              <X className="h-3 w-3" />
+                            </button>
+                          ) : null}
+                        </li>
+                      );
+                    })}
+                  </ul>
+                ) : null}
+              </div>
+            ) : null}
 
             {linkedBranches.length > 0 ? (
               <div className="flex flex-wrap items-center gap-1.5">
@@ -998,6 +1153,7 @@ export function IssuesTab({
                                 gitBranch={gitBranch}
                                 link={gitLinks?.issues?.[String(issue.number)] ?? null}
                                 driveLink={gitLinks?.driveLinks?.[String(issue.number)] ?? null}
+                                memoCount={getLinkedMemosForIssue(issue.number).length}
                                 showReleaseBadge={false}
                                 onSelectIssue={(num) => onSelectIssue(num)}
                                 onJumpToIssueCommits={onJumpToIssueCommits}
@@ -1060,6 +1216,7 @@ export function IssuesTab({
                                 gitBranch={gitBranch}
                                 link={gitLinks?.issues?.[String(issue.number)] ?? null}
                                 driveLink={gitLinks?.driveLinks?.[String(issue.number)] ?? null}
+                                memoCount={getLinkedMemosForIssue(issue.number).length}
                                 showReleaseBadge={false}
                                 onSelectIssue={(num) => onSelectIssue(num)}
                                 onJumpToIssueCommits={onJumpToIssueCommits}
@@ -1134,6 +1291,7 @@ export function IssuesTab({
                                   gitBranch={gitBranch}
                                   link={gitLinks?.issues?.[String(issue.number)] ?? null}
                                   driveLink={gitLinks?.driveLinks?.[String(issue.number)] ?? null}
+                                  memoCount={getLinkedMemosForIssue(issue.number).length}
                                   showReleaseBadge={false}
                                   onSelectIssue={(num) => onSelectIssue(num)}
                                   onJumpToIssueCommits={onJumpToIssueCommits}
@@ -1214,6 +1372,7 @@ export function IssuesTab({
                     gitBranch={gitBranch}
                     link={gitLinks?.issues?.[String(issue.number)] ?? null}
                     driveLink={gitLinks?.driveLinks?.[String(issue.number)] ?? null}
+                    memoCount={getLinkedMemosForIssue(issue.number).length}
                     showReleaseBadge={true}
                     onSelectIssue={(num) => onSelectIssue(num)}
                     onJumpToIssueCommits={onJumpToIssueCommits}

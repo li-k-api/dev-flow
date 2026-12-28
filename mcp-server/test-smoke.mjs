@@ -412,6 +412,40 @@ try {
     const branchCtxJson = JSON.parse(branchCtxRes.content[0].text);
     assert.equal(branchCtxJson.git?.branch, 'feat/#61-memo-context');
     assert.equal(branchCtxJson.branchIssueNumber, 61);
+
+    // Link a pinned memo to issue #61 and verify branchLinkedMemos surfaces in context
+    await rpc('tools/call', {
+      name: 'devflow_rpc',
+      arguments: {
+        method: 'PUT',
+        path: '/api/memos',
+        body: {
+          activeId: 'memo-linked',
+          notes: [
+            {
+              id: 'memo-linked',
+              title: '이슈 61 메모',
+              content: '핵심 설계 노트',
+              pinned: true,
+              links: {
+                issues: [{ number: 61, repoPath: tmpGitDir, titleSnapshot: 'Memo Context' }],
+                files: [{ repoPath: tmpGitDir, path: 'README.md' }],
+              },
+              updatedAt: '2026-12-29T00:00:00.000Z',
+            },
+          ],
+        },
+      },
+    });
+    const linkedCtxRes = await rpc('tools/call', {
+      name: 'devflow_get_workspace_context',
+      arguments: { repoPath: tmpGitDir },
+    });
+    const linkedCtxJson = JSON.parse(linkedCtxRes.content[0].text);
+    assert.equal(linkedCtxJson.memos[0].pinned, true);
+    assert.equal(linkedCtxJson.memos[0].links?.issues?.[0]?.number, 61);
+    assert.equal(linkedCtxJson.branchLinkedMemos?.length, 1);
+    assert.equal(linkedCtxJson.branchLinkedMemos[0].id, 'memo-linked');
   } finally {
     await fs.rm(tmpGitDir, { recursive: true, force: true });
   }
