@@ -1,4 +1,13 @@
-import { Check, ChevronDown, FolderGit2, GitBranch, Lock, RefreshCw, Trash2 } from 'lucide-react';
+import {
+  Check,
+  ChevronDown,
+  FolderGit2,
+  GitBranch,
+  Lock,
+  RefreshCw,
+  Search,
+  Trash2,
+} from 'lucide-react';
 import { useRef, useState } from 'react';
 import { Button } from '@/components/ui/button';
 import { Input } from '@/components/ui/input';
@@ -17,6 +26,7 @@ interface HeaderBarProps {
   loading: boolean;
   deletingWorkspacePath?: string | null;
   onRefresh: () => void;
+  onOpenCommandPalette?: () => void;
   onSelectWorkspace: (nextPath: string) => void;
   onDeleteWorkspace?: (targetPath: string) => void;
   onEnableAutoFollow?: () => void;
@@ -34,6 +44,7 @@ export function HeaderBar({
   loading,
   deletingWorkspacePath = null,
   onRefresh,
+  onOpenCommandPalette,
   onSelectWorkspace,
   onDeleteWorkspace,
   onEnableAutoFollow,
@@ -47,6 +58,7 @@ export function HeaderBar({
 
   const repoLabel = repoPath ? folderName(repoPath) : '워크스페이스 선택';
   const subRepoCount = git?.isMultiRepo ? (git.subRepos?.length ?? 0) : 0;
+  const isMac = typeof navigator !== 'undefined' && /Mac|iPhone|iPad/.test(navigator.platform);
 
   const handleSubmitPath = (e: React.FormEvent) => {
     e.preventDefault();
@@ -222,6 +234,21 @@ export function HeaderBar({
         </div>
 
         <div className="flex shrink-0 items-center gap-1">
+          {onOpenCommandPalette ? (
+            <button
+              type="button"
+              onClick={onOpenCommandPalette}
+              title={`통합 빠른 이동 (${isMac ? '⌘K' : 'Ctrl+K'})`}
+              aria-label="통합 빠른 이동 열기"
+              className="inline-flex h-7 items-center gap-1.5 rounded-md border border-[var(--ui-border)] bg-[var(--ui-subtle)] px-2 text-[11.5px] text-[var(--ui-muted)] transition-colors hover:bg-[var(--ui-hover)] hover:text-[var(--ui-fg)] cursor-pointer"
+            >
+              <Search className="h-3 w-3" />
+              <span className="hidden sm:inline">검색</span>
+              <kbd className="font-mono-code hidden rounded border border-[var(--ui-border-strong)] bg-[var(--ui-card)] px-1 text-[10px] leading-4 text-[var(--ui-muted)] sm:inline">
+                {isMac ? '⌘K' : 'Ctrl+K'}
+              </kbd>
+            </button>
+          ) : null}
           <Button
             type="button"
             variant="ghost"

@@ -3465,4 +3465,81 @@ describe('sidecar HTTP + SSE server', () => {
       rmSync(nonGitDir, { recursive: true, force: true });
     }
   });
+
+  it('serves GET /api/files/search-content with ignore, binary, size, per-file, and result caps', async () => {
+    const csDataDir = mkdtempSync(join(tmpdir(), 'sidecar-cs-data-'));
+    const csRepoDir = realpathSync(mkdtempSync(join(tmpdir(), 'sidecar-cs-repo-')));
+    mkdirSync(join(csRepoDir, 'src'), { recursive: true });
+    mkdirSync(join(csRepoDir, 'node_modules', 'pkg'), { recursive: true });
+    mkdirSync(join(csRepoDir, 'dist'), { recursive: true });
+
+    writeFileSync(
+      join(csRepoDir, 'src', 'alpha.ts'),
+      [
+        'export const NEEDLE_TOKEN = 1;',
+        'const other = 2;',
+        'console.log(NEEDLE_TOKEN);',
+        'return NEEDLE_TOKEN + 1;',
+        'const fourth = NEEDLE_TOKEN;',
+      ].join('\n'),
+    );
+    writeFileSync(join(csRepoDir, 'src', 'beta.ts'), 'const x = "needle_token";\n');
+    writeFileSync(join(csRepoDir, 'node_modules', 'pkg', 'index.js'), 'NEEDLE_TOKEN\n');
+    writeFileSync(join(csRepoDir, 'dist', 'bundle.js'), 'NEEDLE_TOKEN\n');
+    writeFileSync(join(csRepoDir, 'package-lock.json'), '{"a":"NEEDLE_TOKEN"}\n');
+    writeFileSync(
+      join(csRepoDir, 'src', 'binary.bin'),
+      Buffer.concat([Buffer.from('NEEDLE_TOKEN'), Buffer.from([0x00, 0x01])]),
+    );
+    writeFileSync(join(csRepoDir, 'src', 'huge.txt'), `NEEDLE_TOKEN\n${'a'.repeat(520 * 1024)}`);
+
+    const csServer = createSidecarServer({
+      port: 0,
+      token,
+      dataDir: csDataDir,
+      watchGit: false,
+      git: {
+        resolveGitRepo: async () => ({ isGitRepo: false, repoPath: csRepoDir }),
+        getWorkingTreeStatus: async () => ({ files: [] }),
+      },
+      github: {},
+    });
+    const { port: csPort } = await csServer.start();
+    const headers = { 'X-Sidecar-Token': token };
+    const searchContent = async (params) => {
+      const qs = new URLSearchParams({ repoPath: csRepoDir, ...params });
+      const res = await fetch(`http://127.0.0.1:${csPort}/api/files/search-content?${qs}`, {
+        headers,
+      });
+      return { status: res.status, body: await res.json() };
+    };
+
+    try {
+      // Short query (< 2 chars) returns empty immediately
+      const shortRes = await searchContent({ q: 'N' });
+      assert.equal(shortRes.status, 200);
+      assert.deepEqual(shortRes.body.results, []);
+
+      // Matches src/alpha.ts (capped at 3 matches/file) + src/beta.ts (case-insensitive)
+      const okRes = await searchContent({ q: 'NEEDLE_TOKEN' });
+      assert.equal(okRes.status, 200);
+      assert.equal(okRes.body.truncated, false);
+      const alphaMatches = okRes.body.results.filter((r) => r.path === 'src/alpha.ts');
+      const betaMatches = okRes.body.results.filter((r) => r.path === 'src/beta.ts');
+      assert.equal(alphaMatches.length, 3);
+      assert.equal(alphaMatches[0].line, 1);
+      assert.equal(betaMatches.length, 1);
+      assert.equal(okRes.body.results.length, 4);
+
+      // Total limit triggers truncated flag
+      const capRes = await searchContent({ q: 'NEEDLE_TOKEN', limit: '2' });
+      assert.equal(capRes.status, 200);
+      assert.equal(capRes.body.results.length, 2);
+      assert.equal(capRes.body.truncated, true);
+    } finally {
+      await csServer.stop();
+      rmSync(csRepoDir, { recursive: true, force: true });
+      rmSync(csDataDir, { recursive: true, force: true });
+    }
+  });
 });

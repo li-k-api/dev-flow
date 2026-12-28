@@ -37,6 +37,7 @@ import type {
   ChangedFileSummary,
   DiffBundleResponse,
   FileCreateResponse,
+  FileOpenRequest,
   FileSearchResponse,
   FileSearchResult,
   FileTreeResponse,
@@ -75,6 +76,8 @@ interface FileExplorerTabProps {
   stashCount?: number;
   gitBranch?: string | null;
   canJumpToIssue?: boolean;
+  openFileRequest?: FileOpenRequest | null;
+  onFileOpened?: (path: string) => void;
   onJumpToIssue?: (issueNumber: number, targetSubRepoPath?: string | null) => void;
   onJumpToCommit?: (sha: string, targetSubRepoPath?: string | null) => void;
   onOpenStashDialog?: () => void;
@@ -87,6 +90,7 @@ interface OpenFileState {
   kind: 'file';
   path: string;
   initialViewMode?: ViewMode;
+  initialLine?: number | null;
   /** Diff against this commit instead of HEAD (opened from the "PR 전체" list). */
   diffBase?: string | null;
   /** Bumped on every open so reopening a file starts a fresh detail view. */
@@ -150,6 +154,8 @@ export function FileExplorerTab({
   stashCount = 0,
   gitBranch = null,
   canJumpToIssue = false,
+  openFileRequest = null,
+  onFileOpened,
   onJumpToIssue,
   onJumpToCommit,
   onOpenStashDialog,
@@ -189,6 +195,7 @@ export function FileExplorerTab({
   const searchReqIdRef = useRef(0);
   const openSeqRef = useRef(0);
   const branchReqIdRef = useRef(0);
+  const lastOpenFileReqSeqRef = useRef<number>(-1);
   const pendingRevealDirRef = useRef<string | null>(null);
   const pendingRevealFileRef = useRef<string | null>(null);
   const highlightTimerRef = useRef<number | null>(null);
@@ -270,15 +277,30 @@ export function FileExplorerTab({
   }, [branchFiles]);
 
   const openFile = useCallback(
-    (path: string, initialViewMode?: ViewMode) => {
+    (path: string, initialViewMode?: ViewMode, initialLine?: number | null) => {
       openSeqRef.current += 1;
       setContextMenu(null);
       // In "PR 전체" a file's diff covers the whole branch, not only uncommitted edits.
       const diffBase = changeScope === 'pr' ? branchDiffBases.get(path) : undefined;
-      setOpenFileState({ kind: 'file', path, initialViewMode, diffBase, seq: openSeqRef.current });
+      onFileOpened?.(path);
+      setOpenFileState({
+        kind: 'file',
+        path,
+        initialViewMode,
+        initialLine: initialLine ?? null,
+        diffBase,
+        seq: openSeqRef.current,
+      });
     },
-    [changeScope, branchDiffBases],
+    [changeScope, branchDiffBases, onFileOpened],
   );
+
+  // Open a file requested externally (e.g. from the command palette).
+  useEffect(() => {
+    if (!openFileRequest || openFileRequest.seq === lastOpenFileReqSeqRef.current) return;
+    lastOpenFileReqSeqRef.current = openFileRequest.seq;
+    openFile(openFileRequest.path, openFileRequest.viewMode, openFileRequest.line ?? null);
+  }, [openFileRequest, openFile]);
 
   const openCompare = useCallback((left: string, right: string) => {
     openSeqRef.current += 1;
@@ -681,6 +703,7 @@ export function FileExplorerTab({
       rootPath={rootPath}
       filePath={openFileState.path}
       initialViewMode={openFileState.initialViewMode}
+      initialLine={openFileState.initialLine}
       diffBase={openFileState.diffBase}
       isActive={isActive}
       mcpMode={mcpMode}

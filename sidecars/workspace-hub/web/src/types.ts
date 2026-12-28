@@ -407,6 +407,31 @@ export interface FileSearchResponse {
   truncated: boolean;
 }
 
+export interface FileContentSearchMatch {
+  path: string;
+  name: string;
+  line: number;
+  column: number;
+  preview: string;
+  matchStart: number;
+  matchEnd: number;
+  status: FileGitStatus | null;
+}
+
+export interface FileContentSearchResponse {
+  query: string;
+  results: FileContentSearchMatch[];
+  truncated: boolean;
+  scannedFiles: number;
+}
+
+export interface FileOpenRequest {
+  path: string;
+  line?: number;
+  viewMode?: 'preview' | 'code' | 'diff';
+  seq: number;
+}
+
 export type FilePreviewKind =
   | 'html'
   | 'svg'

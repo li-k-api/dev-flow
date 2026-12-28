@@ -14,16 +14,21 @@ import { buildSvgPreviewDocumentWithCsp } from '../../../../src/svg-source-map.m
 import { ASSET_MIME_TYPES, readBodyJson, sendJson } from '../http.mjs';
 import {
   buildWorkspaceFileTree,
+  DEFAULT_CONTENT_SEARCH_LIMIT,
   DEFAULT_SEARCH_LIMIT,
   detectPreviewKind,
   HTML_EXTS,
   IMAGE_EXTS,
   isInsideGitDir,
   listWorkspaceDir,
+  looksBinary,
+  MAX_CONTENT_SEARCH_LIMIT,
   MAX_SEARCH_LIMIT,
+  MIN_CONTENT_QUERY_LEN,
   normalizeRelPath,
   resolveWorkspaceFile,
   SVG_EXTS,
+  searchWorkspaceContent,
   searchWorkspaceFiles,
 } from '../workspace-files.mjs';
 
@@ -55,15 +60,6 @@ const PREVIEW_SANDBOX_CSP = 'sandbox allow-scripts allow-forms allow-modals allo
 /** Version token for a file's bytes; the editor sends it back so saves can detect outside changes. */
 function hashFileContent(buf) {
   return createHash('sha256').update(buf).digest('hex');
-}
-
-/** Binary when a NUL byte shows up in the first 8 KB, the same rule git uses. */
-function looksBinary(buf) {
-  const scanLen = Math.min(buf.length, 8192);
-  for (let i = 0; i < scanLen; i += 1) {
-    if (buf[i] === 0) return true;
-  }
-  return false;
 }
 
 /** True when the bytes are valid UTF-8 that round-trips exactly, so editing can't corrupt them. */
@@ -186,6 +182,34 @@ export function registerFilesRoutes(router, ctx) {
       limit,
     });
     sendJson(res, 200, searchPayload);
+    return;
+  });
+
+  router.add('GET', '/api/files/search-content', async ({ res, url }) => {
+    const rootReal = resolveWorkspaceRoot(url.searchParams.get('repoPath'));
+    const q = url.searchParams.get('q') || '';
+    if (q.trim().length < MIN_CONTENT_QUERY_LEN) {
+      sendJson(res, 200, { query: q.trim(), results: [], truncated: false, scannedFiles: 0 });
+      return;
+    }
+    const includeIgnored = url.searchParams.get('includeIgnored') === '1';
+    const rawLimit = url.searchParams.get('limit');
+    const parsedLimit = rawLimit ? Number(rawLimit) : DEFAULT_CONTENT_SEARCH_LIMIT;
+    const limit =
+      Number.isFinite(parsedLimit) && parsedLimit > 0
+        ? Math.min(Math.trunc(parsedLimit), MAX_CONTENT_SEARCH_LIMIT)
+        : DEFAULT_CONTENT_SEARCH_LIMIT;
+    const { git: gitInfo } = await resolveRepoContext(rootReal, {
+      includeStatus: false,
+      includeMerge: false,
+    });
+    const statusResult = await getWorkspaceWorkingTreeStatus(rootReal, gitInfo);
+    const payload = await searchWorkspaceContent(rootReal, q, {
+      includeIgnored,
+      statusEntries: statusResult.files || [],
+      limit,
+    });
+    sendJson(res, 200, payload);
     return;
   });
 

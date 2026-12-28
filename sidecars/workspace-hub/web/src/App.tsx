@@ -1,5 +1,6 @@
 import { GitBranch } from 'lucide-react';
 import { lazy, Suspense, useCallback, useEffect, useRef, useState } from 'react';
+import { CommandPalette } from '@/components/CommandPalette';
 import { FileExplorerTab } from '@/components/FileExplorerTab';
 import { GitGraphTab } from '@/components/GitGraphTab';
 import { HeaderBar } from '@/components/HeaderBar';
@@ -23,6 +24,7 @@ import {
 import type {
   ActiveSessionMeta,
   DeleteWorkspaceResponse,
+  FileOpenRequest,
   GitGraphCommit,
   GitHubIssue,
   GitInfo,
@@ -76,6 +78,12 @@ export function App() {
   }>({ open: false, issueNumber: null });
   const [stashDialogOpen, setStashDialogOpen] = useState(false);
   const [stashCount, setStashCount] = useState(0);
+  const [paletteOpen, setPaletteOpen] = useState(false);
+  const [recentFiles, setRecentFiles] = useState<string[]>([]);
+  const [fileOpenRequest, setFileOpenRequest] = useState<FileOpenRequest | null>(null);
+  const [memoOpenRequest, setMemoOpenRequest] = useState<{ id: string; seq: number } | null>(null);
+  const openFileReqSeqRef = useRef(0);
+  const memoOpenReqSeqRef = useRef(0);
 
   const toastTimerRef = useRef<number | null>(null);
   const panelConversationIdRef = useRef(panelConversationId);
@@ -208,6 +216,8 @@ export function App() {
         files.clear();
         issues.clear();
         graph.clear();
+        setRecentFiles([]);
+        setFileOpenRequest(null);
       } else {
         graph.setLimit(GIT_GRAPH_PAGE_SIZE);
       }
@@ -847,6 +857,27 @@ export function App() {
     }
   };
 
+  const handleFileOpened = useCallback((path: string) => {
+    setRecentFiles((prev) => [path, ...prev.filter((p) => p !== path)].slice(0, 8));
+  }, []);
+
+  // Global Cmd+K / Ctrl+K shortcut to toggle the quick-jump command palette.
+  useEffect(() => {
+    const onKeyDown = (ev: KeyboardEvent) => {
+      if (
+        (ev.metaKey || ev.ctrlKey) &&
+        !ev.altKey &&
+        !ev.shiftKey &&
+        ev.key.toLowerCase() === 'k'
+      ) {
+        ev.preventDefault();
+        setPaletteOpen((prev) => !prev);
+      }
+    };
+    window.addEventListener('keydown', onKeyDown);
+    return () => window.removeEventListener('keydown', onKeyDown);
+  }, []);
+
   const fileTree = files.fileTree;
   const gitGraph = graph.graph;
   const changedCount =
@@ -883,6 +914,7 @@ export function App() {
           void runUnifiedSync();
         }}
         onRefresh={refreshAll}
+        onOpenCommandPalette={() => setPaletteOpen(true)}
         onJumpToIssue={(num) => void openIssueDetail(num)}
       />
 
@@ -990,6 +1022,8 @@ export function App() {
             stashCount={stashCount}
             gitBranch={effectiveGit?.branch ?? null}
             canJumpToIssue={canJumpToIssue}
+            openFileRequest={fileOpenRequest}
+            onFileOpened={handleFileOpened}
             onJumpToIssue={jumpToIssueFromFile}
             onJumpToCommit={jumpToCommit}
             onOpenStashDialog={() => setStashDialogOpen(true)}
@@ -1112,7 +1146,7 @@ export function App() {
         >
           {mountedTabs.memo ? (
             <Suspense fallback={<LazyPaneFallback />}>
-              <MemoTab onNotify={showToast} />
+              <MemoTab onNotify={showToast} requestedMemoId={memoOpenRequest} />
             </Suspense>
           ) : null}
         </TabsContent>
@@ -1221,6 +1255,43 @@ export function App() {
           }
         }}
         onNotify={showToast}
+      />
+
+      <CommandPalette
+        open={paletteOpen}
+        onOpenChange={setPaletteOpen}
+        repoPath={repoPath}
+        gitRepoPath={activeGitTargetPath}
+        isGitRepo={Boolean(effectiveGit?.isGitRepo)}
+        canJumpToIssue={canJumpToIssue}
+        includeIgnored={files.includeIgnored}
+        changedFiles={fileTree?.changedFiles || []}
+        recentFiles={recentFiles}
+        issues={issues.issues}
+        issuesLoaded={issuesLoaded}
+        onEnsureIssuesLoaded={() => {
+          if (activeGitTargetPathRef.current && targetHasIssues()) {
+            issues.ensureLoaded(activeGitTargetPathRef.current);
+          }
+        }}
+        commits={gitGraph?.commits || []}
+        onSelectFile={(path, line) => {
+          setActiveTab('files');
+          openFileReqSeqRef.current += 1;
+          setFileOpenRequest({
+            path,
+            line,
+            viewMode: line ? 'code' : undefined,
+            seq: openFileReqSeqRef.current,
+          });
+        }}
+        onSelectIssue={(num) => void openIssueDetail(num)}
+        onSelectMemo={(memoId) => {
+          setActiveTab('memo');
+          memoOpenReqSeqRef.current += 1;
+          setMemoOpenRequest({ id: memoId, seq: memoOpenReqSeqRef.current });
+        }}
+        onSelectCommit={(sha) => jumpToCommit(sha)}
       />
     </div>
   );

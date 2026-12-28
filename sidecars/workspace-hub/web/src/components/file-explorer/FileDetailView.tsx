@@ -74,6 +74,8 @@ interface FileDetailViewProps {
   filePath: string;
   /** Open straight into the diff (e.g. from "Diff 바로 보기"); otherwise picked from the file type. */
   initialViewMode?: ViewMode;
+  /** 1-based line to highlight and scroll to when opening from global search. */
+  initialLine?: number | null;
   /** Commit to diff against instead of HEAD (the branch's merge-base when opened from "PR 전체"). */
   diffBase?: string | null;
   /** Whether the File tab is visible; keyboard shortcuts only apply then. */
@@ -92,6 +94,7 @@ export function FileDetailView({
   rootPath,
   filePath: selectedPath,
   initialViewMode,
+  initialLine = null,
   diffBase,
   isActive,
   mcpMode,
@@ -185,8 +188,19 @@ export function FileDetailView({
           if (data.previewKind === 'svg' && !data.deleted) {
             setPickerEnabled(true);
           }
-          if (opts?.initialViewMode === 'diff' && (data.status || data.diff)) {
+          if (initialLine && initialLine > 0 && !data.deleted && !data.isBinary && !data.tooLarge) {
+            setViewMode('code');
+            setHighlightRange({ start: initialLine, end: initialLine });
+            setActiveCodeLine(initialLine);
+          } else if (opts?.initialViewMode === 'diff' && (data.status || data.diff)) {
             setViewMode('diff');
+          } else if (
+            opts?.initialViewMode === 'code' &&
+            !data.deleted &&
+            !data.isBinary &&
+            !data.tooLarge
+          ) {
+            setViewMode('code');
           } else {
             const kind = data.previewKind || 'none';
             if (kind !== 'none' && !data.deleted) {
@@ -208,7 +222,7 @@ export function FileDetailView({
         }
       }
     },
-    [repoPath, diffBase],
+    [repoPath, diffBase, initialLine],
   );
 
   // Load the file when the view opens (a new file remounts this view).

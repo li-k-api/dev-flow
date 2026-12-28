@@ -63,6 +63,7 @@ import { parseJsonc } from '../../../../../src/preview-parsers.mjs';
 
 interface MemoTabProps {
   onNotify: (msg: string, isError?: boolean) => void;
+  requestedMemoId?: { id: string; seq: number } | null;
 }
 
 function addCursorVertical(view: EditorView, direction: -1 | 1): boolean {
@@ -124,7 +125,7 @@ function base64ToUtf8(b64: string): string {
   return new TextDecoder('utf-8', { fatal: true }).decode(bytes);
 }
 
-export function MemoTab({ onNotify }: MemoTabProps) {
+export function MemoTab({ onNotify, requestedMemoId = null }: MemoTabProps) {
   const [notes, setNotes] = useState<MemoNote[]>([
     { id: 'memo-1', title: '메모 1', content: '', updatedAt: new Date().toISOString() },
   ]);
@@ -185,6 +186,8 @@ export function MemoTab({ onNotify }: MemoTabProps) {
   activeIdRef.current = activeId;
   const notesRef = useRef(notes);
   notesRef.current = notes;
+  const lastRequestedMemoSeqRef = useRef<number>(-1);
+  const pendingMemoIdRef = useRef<string | null>(null);
   const searchOpenRef = useRef(searchOpen);
   searchOpenRef.current = searchOpen;
   const searchTextRef = useRef(searchText);
@@ -370,9 +373,13 @@ export function MemoTab({ onNotify }: MemoTabProps) {
           Array.isArray(data.notes) && data.notes.length > 0
             ? data.notes
             : [{ id: 'memo-1', title: '메모 1', content: '', updatedAt: new Date().toISOString() }];
-        const nextActive = nextNotes.some((n) => n.id === data.activeId)
-          ? data.activeId
-          : nextNotes[0].id;
+        const nextActive =
+          pendingMemoIdRef.current && nextNotes.some((n) => n.id === pendingMemoIdRef.current)
+            ? pendingMemoIdRef.current
+            : nextNotes.some((n) => n.id === data.activeId)
+              ? data.activeId
+              : nextNotes[0].id;
+        pendingMemoIdRef.current = null;
         persistCoordinatorRef.current?.cancelPending();
         setNotes(nextNotes);
         setActiveId(nextActive);
@@ -466,6 +473,34 @@ export function MemoTab({ onNotify }: MemoTabProps) {
     }
     flushPersist(currentNotes, nextId);
   };
+
+  // Switch note when requested externally (e.g. from the command palette).
+  useEffect(() => {
+    if (!requestedMemoId || requestedMemoId.seq === lastRequestedMemoSeqRef.current) return;
+    lastRequestedMemoSeqRef.current = requestedMemoId.seq;
+    if (!loadedRef.current) {
+      pendingMemoIdRef.current = requestedMemoId.id;
+      return;
+    }
+    const target = notesRef.current.find((n) => n.id === requestedMemoId.id);
+    if (!target || target.id === activeIdRef.current) return;
+    setActiveId(target.id);
+    activeIdRef.current = target.id;
+    setRenaming(false);
+    const view = viewRef.current;
+    if (view) {
+      syncingDocRef.current = true;
+      view.dispatch({
+        changes: { from: 0, to: view.state.doc.length, insert: target.content },
+        selection: EditorSelection.cursor(0),
+      });
+      syncingDocRef.current = false;
+      syncLanguageExtension(view, target.content);
+      updateCursorStats(view);
+      view.focus();
+    }
+    flushPersist(notesRef.current, target.id);
+  }, [requestedMemoId, syncLanguageExtension, updateCursorStats, flushPersist]);
 
   const handleAddNote = () => {
     const currentNotes = notesRef.current;

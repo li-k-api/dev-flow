@@ -1,11 +1,13 @@
 import { existsSync, realpathSync } from 'node:fs';
 import {
   readdir as readdirAsync,
+  readFile as readFileAsync,
   realpath as realpathAsync,
   stat as statAsync,
 } from 'node:fs/promises';
 import { basename, extname, isAbsolute, join, relative, resolve } from 'node:path';
 import { getActiveRepoContext } from '../../../src/active-context.mjs';
+import { isGeneratedOrLockPath } from '../../../src/diff-bundle.mjs';
 import { canonicalPath } from '../../../src/paths.mjs';
 
 /**
@@ -45,6 +47,23 @@ export const DEFAULT_SEARCH_LIMIT = 100;
 export const MAX_SEARCH_LIMIT = 200;
 const MAX_SEARCH_SCAN = 100_000;
 const SEARCH_TIME_BUDGET_MS = 2000;
+export const MIN_CONTENT_QUERY_LEN = 2;
+export const DEFAULT_CONTENT_SEARCH_LIMIT = 40;
+export const MAX_CONTENT_SEARCH_LIMIT = 80;
+const MAX_CONTENT_MATCHES_PER_FILE = 3;
+const MAX_CONTENT_FILE_BYTES = 512 * 1024;
+const MAX_CONTENT_SCAN_FILES = 2000;
+const CONTENT_SEARCH_TIME_BUDGET_MS = 1500;
+const CONTENT_READ_CONCURRENCY = 8;
+
+/** Binary when a NUL byte shows up in the first 8 KB, the same rule git uses. */
+export function looksBinary(buf) {
+  const scanLen = Math.min(buf.length, 8192);
+  for (let i = 0; i < scanLen; i += 1) {
+    if (buf[i] === 0) return true;
+  }
+  return false;
+}
 
 export function detectPreviewKind(relPath, ext) {
   const lowerExt = (ext || '').toLowerCase();
@@ -630,5 +649,199 @@ export async function searchWorkspaceFiles(
     query: trimmedQuery,
     results,
     truncated,
+  };
+}
+
+function buildContentPreview(lineText, matchIdx, matchLen, maxLen = 140) {
+  const trimmedLeading = lineText.length - lineText.trimStart().length;
+  const trimmed = lineText.trim();
+  const adjIdx = Math.max(0, matchIdx - trimmedLeading);
+  if (trimmed.length <= maxLen) {
+    return {
+      preview: trimmed,
+      matchStart: Math.min(adjIdx, trimmed.length),
+      matchEnd: Math.min(adjIdx + matchLen, trimmed.length),
+    };
+  }
+  const half = Math.max(20, Math.floor((maxLen - matchLen) / 2));
+  let start = Math.max(0, adjIdx - half);
+  const end = Math.min(trimmed.length, start + maxLen);
+  if (end - start < maxLen) {
+    start = Math.max(0, end - maxLen);
+  }
+  const prefix = start > 0 ? '…' : '';
+  const suffix = end < trimmed.length ? '…' : '';
+  const preview = `${prefix}${trimmed.slice(start, end)}${suffix}`;
+  const matchStart = prefix.length + (adjIdx - start);
+  const matchEnd = Math.min(preview.length - suffix.length, matchStart + matchLen);
+  return { preview, matchStart, matchEnd };
+}
+
+/**
+ * Bounded workspace-wide text content search for the command palette.
+ * Skips ignored dirs, symlinks, generated/lock files, binaries, and files > 512 KB.
+ */
+export async function searchWorkspaceContent(
+  rootReal,
+  rawQuery,
+  {
+    includeIgnored = false,
+    statusEntries = [],
+    limit = DEFAULT_CONTENT_SEARCH_LIMIT,
+    maxMatchesPerFile = MAX_CONTENT_MATCHES_PER_FILE,
+    maxFileBytes = MAX_CONTENT_FILE_BYTES,
+    maxScanFiles = MAX_CONTENT_SCAN_FILES,
+    timeBudgetMs = CONTENT_SEARCH_TIME_BUDGET_MS,
+  } = {},
+) {
+  const trimmedQuery = typeof rawQuery === 'string' ? rawQuery.trim() : '';
+  if (trimmedQuery.length < MIN_CONTENT_QUERY_LEN) {
+    return { query: trimmedQuery, results: [], truncated: false, scannedFiles: 0 };
+  }
+  const queryLower = trimmedQuery.toLowerCase();
+  const parsedLimit = Number(limit);
+  const maxResults =
+    Number.isFinite(parsedLimit) && parsedLimit > 0
+      ? Math.min(Math.trunc(parsedLimit), MAX_CONTENT_SEARCH_LIMIT)
+      : DEFAULT_CONTENT_SEARCH_LIMIT;
+  const perFileCap = Math.max(1, Math.min(10, Math.trunc(maxMatchesPerFile) || 3));
+  const deadline = Date.now() + Math.max(100, timeBudgetMs);
+
+  const statusMap = buildStatusMap(statusEntries);
+  const queue = [{ dirAbs: rootReal, relPrefix: '' }];
+  const candidateFiles = [];
+  let truncated = false;
+
+  // Phase 1: Collect candidate file paths within scan/time budget.
+  while (queue.length > 0 && candidateFiles.length < maxScanFiles) {
+    if (Date.now() >= deadline) {
+      truncated = true;
+      break;
+    }
+    const { dirAbs, relPrefix } = queue.shift();
+    let dirEntries;
+    try {
+      dirEntries = await readdirAsync(dirAbs, { withFileTypes: true });
+    } catch {
+      continue;
+    }
+    dirEntries.sort((a, b) => {
+      const aDir = a.isDirectory() ? 0 : 1;
+      const bDir = b.isDirectory() ? 0 : 1;
+      if (aDir !== bDir) return aDir - bDir;
+      return a.name.localeCompare(b.name);
+    });
+
+    for (const entry of dirEntries) {
+      if (entry.isSymbolicLink()) continue;
+      const name = entry.name;
+      const relPath = relPrefix ? `${relPrefix}/${name}` : name;
+      if (entry.isDirectory()) {
+        if (!includeIgnored && DEFAULT_IGNORED_DIRS.has(name)) continue;
+        queue.push({ dirAbs: join(dirAbs, name), relPrefix: relPath });
+      } else if (entry.isFile()) {
+        if (!includeIgnored && DEFAULT_IGNORED_FILES.has(name)) continue;
+        if (!includeIgnored && isGeneratedOrLockPath(relPath)) continue;
+        candidateFiles.push({
+          absPath: join(dirAbs, name),
+          relPath,
+          name,
+        });
+        if (candidateFiles.length >= maxScanFiles) {
+          truncated = true;
+          break;
+        }
+      }
+    }
+  }
+
+  // Phase 2: Bounded concurrent read & case-insensitive substring scan.
+  const results = [];
+  let scannedFiles = 0;
+  let nextIdx = 0;
+  let stopped = false;
+
+  async function worker() {
+    while (!stopped) {
+      if (results.length >= maxResults || Date.now() >= deadline) {
+        truncated = true;
+        stopped = true;
+        return;
+      }
+      const idx = nextIdx;
+      nextIdx += 1;
+      if (idx >= candidateFiles.length) return;
+
+      const file = candidateFiles[idx];
+      let st;
+      try {
+        st = await statAsync(file.absPath);
+      } catch {
+        continue;
+      }
+      if (!st.isFile() || st.size === 0 || st.size > maxFileBytes) continue;
+
+      let buf;
+      try {
+        buf = await readFileAsync(file.absPath);
+      } catch {
+        continue;
+      }
+      scannedFiles += 1;
+      if (looksBinary(buf)) continue;
+
+      const text = buf.toString('utf-8');
+      if (!text.toLowerCase().includes(queryLower)) continue;
+
+      const fileStatus = lookupByPath(statusMap, file.relPath);
+      const lines = text.split(/\r?\n/);
+      let fileMatches = 0;
+      for (let lineIdx = 0; lineIdx < lines.length; lineIdx += 1) {
+        const lineText = lines[lineIdx];
+        const colIdx = lineText.toLowerCase().indexOf(queryLower);
+        if (colIdx === -1) continue;
+        const { preview, matchStart, matchEnd } = buildContentPreview(
+          lineText,
+          colIdx,
+          trimmedQuery.length,
+        );
+        if (results.length >= maxResults) {
+          truncated = true;
+          stopped = true;
+          return;
+        }
+        results.push({
+          path: file.relPath,
+          name: file.name,
+          line: lineIdx + 1,
+          column: colIdx + 1,
+          preview,
+          matchStart,
+          matchEnd,
+          status: fileStatus?.status ?? null,
+        });
+        fileMatches += 1;
+        if (fileMatches >= perFileCap) break;
+      }
+    }
+  }
+
+  await Promise.all(
+    Array.from({ length: Math.min(CONTENT_READ_CONCURRENCY, candidateFiles.length) }, () =>
+      worker(),
+    ),
+  );
+
+  results.sort((a, b) => {
+    const pCmp = a.path.localeCompare(b.path);
+    if (pCmp !== 0) return pCmp;
+    return a.line - b.line;
+  });
+
+  return {
+    query: trimmedQuery,
+    results,
+    truncated,
+    scannedFiles,
   };
 }
