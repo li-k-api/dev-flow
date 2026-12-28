@@ -1,5 +1,6 @@
 import { useEffect, useRef, useState } from 'react';
 import { isLocalRelativeAssetUrl, resolveRelativeAssetPath } from '@/lib/asset-paths';
+import { captureHtmlElementPreview, type ElementCaptureResult } from '@/lib/element-capture';
 import { fetchRawAsDataUrl, fetchRawAsText } from '@/lib/sidecar';
 import type { PickedHtmlComponent } from '@/types';
 import {
@@ -10,6 +11,10 @@ import {
   isUnsafeHtmlPreviewUri,
   sanitizeAndScopeHtmlCss,
 } from '../../../../../../src/html-source-map.mjs';
+import {
+  filterConciseComputedStyles,
+  HTML_COMPUTED_STYLE_KEYS,
+} from '../../../../../../src/picker-context.mjs';
 import { createCachedAssetLoader } from '../../../../../../src/preview-parsers.mjs';
 import { sanitizeCssText, stripCssComments } from '../../../../../../src/svg-sanitize.mjs';
 
@@ -23,6 +28,7 @@ export interface HtmlPreviewPaneProps {
   findActiveIndex: number;
   onFindMatchCountChange: (total: number) => void;
   onPick: (picked: PickedHtmlComponent) => void;
+  onCaptureReady?: (picked: PickedHtmlComponent, result: ElementCaptureResult) => void;
   onEscapePicker: () => void;
   onHasScriptsChange?: (hasScripts: boolean) => void;
 }
@@ -139,7 +145,12 @@ function buildSelector(el: Element, bodyEl: HTMLElement): string {
   return parts.join(' > ');
 }
 
-function collectMetadata(el: Element, bodyEl: HTMLElement, filePath: string): PickedHtmlComponent {
+function collectMetadata(
+  el: Element,
+  bodyEl: HTMLElement,
+  filePath: string,
+  append: boolean,
+): PickedHtmlComponent {
   const startLine = Number(el.getAttribute('data-ag-line')) || 1;
   const endLine = Number(el.getAttribute('data-ag-end-line')) || startLine;
   const tagName = el.tagName ? el.tagName.toLowerCase() : 'element';
@@ -154,6 +165,18 @@ function collectMetadata(el: Element, bodyEl: HTMLElement, filePath: string): Pi
     const val = el.getAttribute(name);
     if (val) attributes[name] = val.length > 60 ? `${val.slice(0, 57)}...` : val;
   }
+  const rawStyles: Record<string, string> = {};
+  try {
+    const cs = window.getComputedStyle(el);
+    for (const key of HTML_COMPUTED_STYLE_KEYS) {
+      const val = cs.getPropertyValue(key);
+      if (val) rawStyles[key] = val;
+    }
+  } catch {
+    // Ignore getComputedStyle failure
+  }
+  const rect = el.getBoundingClientRect();
+  const boundingBox = { width: Math.round(rect.width), height: Math.round(rect.height) };
   const clone = el.cloneNode(false) as Element;
   clone.removeAttribute('data-ag-line');
   clone.removeAttribute('data-ag-end-line');
@@ -171,6 +194,9 @@ function collectMetadata(el: Element, bodyEl: HTMLElement, filePath: string): Pi
     textPreview,
     attributes,
     outerSnippet,
+    computedStyles: filterConciseComputedStyles(rawStyles, 'html'),
+    boundingBox,
+    append,
   };
 }
 
@@ -366,6 +392,7 @@ export function HtmlPreviewPane({
   findActiveIndex,
   onFindMatchCountChange,
   onPick,
+  onCaptureReady,
   onEscapePicker,
   onHasScriptsChange,
 }: HtmlPreviewPaneProps) {
@@ -380,6 +407,8 @@ export function HtmlPreviewPane({
   filePathRef.current = filePath;
   const onPickRef = useRef(onPick);
   onPickRef.current = onPick;
+  const onCaptureReadyRef = useRef(onCaptureReady);
+  onCaptureReadyRef.current = onCaptureReady;
   const onEscapeRef = useRef(onEscapePicker);
   onEscapeRef.current = onEscapePicker;
   const onFindCountRef = useRef(onFindMatchCountChange);
@@ -500,7 +529,13 @@ export function HtmlPreviewPane({
         }
         ev.preventDefault();
         ev.stopPropagation();
-        onPickRef.current(collectMetadata(target, bodyDiv, filePathRef.current));
+        const picked = collectMetadata(target, bodyDiv, filePathRef.current, ev.shiftKey);
+        onPickRef.current(picked);
+        if (onCaptureReadyRef.current) {
+          void captureHtmlElementPreview(target).then((res) => {
+            onCaptureReadyRef.current?.(picked, res);
+          });
+        }
         return;
       }
       handlePreviewAnchorInteraction(ev, bodyDiv, {

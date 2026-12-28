@@ -3616,4 +3616,68 @@ describe('sidecar HTTP + SSE server', () => {
       rmSync(dgDataDir, { recursive: true, force: true });
     }
   });
+
+  it('stores and serves ephemeral PNG captures via POST /api/captures and GET /api/captures/:id', async () => {
+    const capDataDir = mkdtempSync(join(tmpdir(), 'sidecar-cap-data-'));
+    const capServer = createSidecarServer({
+      port: 0,
+      token,
+      dataDir: capDataDir,
+      watchGit: false,
+      git: {},
+      github: {},
+    });
+    const { port: capPort } = await capServer.start();
+    const capBase = `http://127.0.0.1:${capPort}`;
+    const headers = { 'X-Sidecar-Token': token, 'Content-Type': 'application/json' };
+    // Minimal 1x1 transparent PNG
+    const validPngB64 =
+      'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNkYAAAAAYAAjCB0C8AAAAASUVORK5CYII=';
+    const validDataUrl = `data:image/png;base64,${validPngB64}`;
+
+    try {
+      const badMime = await fetch(`${capBase}/api/captures`, {
+        method: 'POST',
+        headers,
+        body: JSON.stringify({ dataUrl: 'data:image/jpeg;base64,AAAA' }),
+      });
+      assert.equal(badMime.status, 400);
+
+      const oversizeBuf = Buffer.alloc(390 * 1024, 1);
+      const tooBig = await fetch(`${capBase}/api/captures`, {
+        method: 'POST',
+        headers,
+        body: JSON.stringify({
+          dataUrl: `data:image/png;base64,${oversizeBuf.toString('base64')}`,
+        }),
+      });
+      assert.equal(tooBig.status, 413);
+
+      const badId = await fetch(`${capBase}/api/captures/not-hex`, { headers });
+      assert.equal(badId.status, 400);
+
+      const missing = await fetch(`${capBase}/api/captures/${'a'.repeat(32)}`, { headers });
+      assert.equal(missing.status, 404);
+
+      const createdRes = await fetch(`${capBase}/api/captures`, {
+        method: 'POST',
+        headers,
+        body: JSON.stringify({ dataUrl: validDataUrl, name: 'btn-L10.png' }),
+      });
+      assert.equal(createdRes.status, 201);
+      const created = await createdRes.json();
+      assert.match(created.id, /^[0-9a-f]{32}$/);
+      assert.equal(created.uri, `devflow://captures/${created.id}.png`);
+      assert.equal(created.mimeType, 'image/png');
+
+      const fetched = await fetch(`${capBase}/api/captures/${created.id}`, { headers });
+      assert.equal(fetched.status, 200);
+      assert.equal(fetched.headers.get('content-type'), 'image/png');
+      const fetchedBuf = Buffer.from(await fetched.arrayBuffer());
+      assert.deepEqual(fetchedBuf, Buffer.from(validPngB64, 'base64'));
+    } finally {
+      await capServer.stop();
+      rmSync(capDataDir, { recursive: true, force: true });
+    }
+  });
 });

@@ -58,12 +58,14 @@ export async function dispatchPromptOrAttach({
   attachment,
   label,
   onNotify,
+  images,
 }: {
   delivery: PromptDeliveryMode;
   prompt: string;
   attachment: ChatAttachment;
   label: string;
   onNotify: Notify;
+  images?: Array<{ data: string; mimeType: string }>;
 }): Promise<void> {
   if (delivery === 'attach') {
     await attachAndNotify(attachment, label, onNotify);
@@ -84,7 +86,7 @@ export async function dispatchPromptOrAttach({
     );
     return;
   }
-  const res = await sendMessageToCurrentChat(prompt);
+  const res = await sendMessageToCurrentChat(prompt, images ? { images } : undefined);
   if (res.ok) {
     onNotify(`현재 채팅에 요청했습니다: ${label}`);
     return;

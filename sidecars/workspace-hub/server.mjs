@@ -16,6 +16,7 @@ import { createIssuesCache } from './server/issues-cache.mjs';
 import { createPreviewAuth } from './server/preview-auth.mjs';
 import { createRepoContext } from './server/repo-context.mjs';
 import { createRouter } from './server/router.mjs';
+import { registerCapturesRoutes } from './server/routes/captures.mjs';
 import { registerFilesRoutes } from './server/routes/files.mjs';
 import { registerGitRoutes } from './server/routes/git.mjs';
 import { registerIssuesRoutes } from './server/routes/issues.mjs';
@@ -141,6 +142,7 @@ export function createSidecarServer(options = {}) {
   const router = createRouter();
   registerWorkspaceRoutes(router, ctx);
   registerFilesRoutes(router, ctx);
+  registerCapturesRoutes(router, ctx);
   registerGitRoutes(router, ctx);
   registerIssuesRoutes(router, ctx);
   registerMemosRoutes(router, ctx);

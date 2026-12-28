@@ -7,7 +7,7 @@ import {
   registerAppResource,
   registerAppTool,
 } from '@modelcontextprotocol/ext-apps/server';
-import { McpServer } from '@modelcontextprotocol/sdk/server/mcp.js';
+import { McpServer, ResourceTemplate } from '@modelcontextprotocol/sdk/server/mcp.js';
 import { StdioServerTransport } from '@modelcontextprotocol/sdk/server/stdio.js';
 import { z } from 'zod';
 import { createSidecarServer } from '../../sidecars/workspace-hub/server.mjs';
@@ -185,6 +185,36 @@ async function main() {
         },
       ],
     }),
+  );
+
+  // Temporary PNG captures from the HTML/SVG element picker (in-memory on loopback sidecar).
+  server.registerResource(
+    'Dev Flow Element Capture',
+    new ResourceTemplate('devflow://captures/{id}.png', { list: undefined }),
+    {
+      description: 'HTML/SVG element picker preview capture image',
+      mimeType: 'image/png',
+    },
+    async (uri, variables) => {
+      const id = typeof variables.id === 'string' ? variables.id : '';
+      if (!/^[0-9a-f]{32}$/.test(id)) {
+        throw new Error('Invalid capture resource id');
+      }
+      const out = await callLoopback('GET', `/api/captures/${id}`);
+      if ('data' in out || !out.res.ok) {
+        throw new Error('Capture not found or expired');
+      }
+      const buf = Buffer.from(await out.res.arrayBuffer());
+      return {
+        contents: [
+          {
+            uri: uri.href,
+            mimeType: 'image/png',
+            blob: buf.toString('base64'),
+          },
+        ],
+      };
+    },
   );
 
   registerAppTool(

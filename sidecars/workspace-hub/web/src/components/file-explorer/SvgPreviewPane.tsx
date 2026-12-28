@@ -1,7 +1,12 @@
 import { useEffect, useRef, useState } from 'react';
 import { Button } from '@/components/ui/button';
+import { captureSvgElementPreview, type ElementCaptureResult } from '@/lib/element-capture';
 import type { PickedElementAncestor, PickedHtmlComponent } from '@/types';
 import { handlePreviewAnchorInteraction } from '../../../../../../src/html-source-map.mjs';
+import {
+  filterConciseComputedStyles,
+  SVG_COMPUTED_STYLE_KEYS,
+} from '../../../../../../src/picker-context.mjs';
 import {
   annotateSvgWithLineNumbers,
   BLOCKED_SVG_TAGS,
@@ -29,6 +34,7 @@ export interface SvgPreviewPaneProps {
   ancestorPickRequest: { index: number; seq: number } | null;
   onMetaChange: (meta: SvgMeta | null) => void;
   onPick: (picked: PickedHtmlComponent) => void;
+  onCaptureReady?: (picked: PickedHtmlComponent, result: ElementCaptureResult) => void;
   onEscapePicker: () => void;
   onOpenCode?: () => void;
 }
@@ -262,7 +268,12 @@ function collectAncestors(el: Element, stage: HTMLElement): PickedElementAncesto
   return chain;
 }
 
-function collectMetadata(el: Element, stage: HTMLElement, filePath: string): PickedHtmlComponent {
+function collectMetadata(
+  el: Element,
+  stage: HTMLElement,
+  filePath: string,
+  append: boolean,
+): PickedHtmlComponent {
   const startLine = Number(el.getAttribute('data-ag-line')) || 1;
   const endLine = Number(el.getAttribute('data-ag-end-line')) || startLine;
   const tagName = el.tagName || 'svg';
@@ -302,6 +313,18 @@ function collectMetadata(el: Element, stage: HTMLElement, filePath: string): Pic
     const val = el.getAttribute(name);
     if (val) attributes[name] = val.length > 48 ? `${val.slice(0, 45)}...` : val;
   }
+  const rawStyles: Record<string, string> = {};
+  try {
+    const cs = window.getComputedStyle(el);
+    for (const key of SVG_COMPUTED_STYLE_KEYS) {
+      const val = cs.getPropertyValue(key);
+      if (val) rawStyles[key] = val;
+    }
+  } catch {
+    // Ignore getComputedStyle failure
+  }
+  const rect = el.getBoundingClientRect();
+  const boundingBox = { width: Math.round(rect.width), height: Math.round(rect.height) };
   const clone = el.cloneNode(false) as Element;
   clone.removeAttribute('data-ag-line');
   clone.removeAttribute('data-ag-end-line');
@@ -320,6 +343,9 @@ function collectMetadata(el: Element, stage: HTMLElement, filePath: string): Pic
     attributes,
     outerSnippet,
     ancestors: collectAncestors(el, stage),
+    computedStyles: filterConciseComputedStyles(rawStyles, 'svg'),
+    boundingBox,
+    append,
   };
 }
 
@@ -400,6 +426,7 @@ export function SvgPreviewPane({
   ancestorPickRequest,
   onMetaChange,
   onPick,
+  onCaptureReady,
   onEscapePicker,
   onOpenCode,
 }: SvgPreviewPaneProps) {
@@ -415,10 +442,14 @@ export function SvgPreviewPane({
   pickerEnabledRef.current = pickerEnabled;
   const zoomRef = useRef(zoom);
   zoomRef.current = zoom;
+  const bgRef = useRef(bg);
+  bgRef.current = bg;
   const filePathRef = useRef(filePath);
   filePathRef.current = filePath;
   const onPickRef = useRef(onPick);
   onPickRef.current = onPick;
+  const onCaptureReadyRef = useRef(onCaptureReady);
+  onCaptureReadyRef.current = onCaptureReady;
   const onEscapeRef = useRef(onEscapePicker);
   onEscapeRef.current = onEscapePicker;
   const onMetaChangeRef = useRef(onMetaChange);
@@ -494,13 +525,20 @@ export function SvgPreviewPane({
     syncOverlaysRef.current();
   };
 
-  const pickElementRef = useRef<(el: Element) => void>(() => {});
-  pickElementRef.current = (el) => {
+  const pickElementRef = useRef<(el: Element, append?: boolean) => void>(() => {});
+  pickElementRef.current = (el, append = false) => {
     const refs = shadowRefs.current;
     if (!refs) return;
     selectedElRef.current = el;
     syncOverlaysRef.current();
-    onPickRef.current(collectMetadata(el, refs.stage, filePathRef.current));
+    const picked = collectMetadata(el, refs.stage, filePathRef.current, append);
+    onPickRef.current(picked);
+    if (onCaptureReadyRef.current) {
+      const svgRoot = refs.stage.querySelector('svg');
+      void captureSvgElementPreview(svgRoot, el, { bg: bgRef.current }).then((res) => {
+        onCaptureReadyRef.current?.(picked, res);
+      });
+    }
   };
 
   // Create Shadow DOM scaffold once and bind listeners
@@ -579,7 +617,7 @@ export function SvgPreviewPane({
       }
       ev.preventDefault();
       ev.stopPropagation();
-      pickElementRef.current(el);
+      pickElementRef.current(el, ev.shiftKey);
     };
     const onAuxClick = (ev: MouseEvent) => {
       handlePreviewAnchorInteraction(ev, stage, {

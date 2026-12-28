@@ -7,6 +7,7 @@ import {
   buildFileAttachment,
   buildModelContextBlocks,
   buildPickedElementAttachment,
+  buildPickedElementsBundleAttachment,
   formatSelectionGroupLabel,
   getBaseName,
   joinWorkspacePath,
@@ -142,6 +143,43 @@ describe('chat-context helpers', () => {
     });
     assert.equal(conflictAtt.label, '충돌 해결 · 파일 3개');
     assert.equal(conflictAtt.description, '충돌 해결 · 파일 3개');
+  });
+
+  it('builds picked element bundle attachments and emits resource_link/image blocks', () => {
+    const bundleAtt = buildPickedElementsBundleAttachment({
+      rootPath: '/repo',
+      filePath: 'web/index.html',
+      kind: 'html',
+      count: 3,
+      prompt: 'BUNDLE_PROMPT',
+      resourceLinks: [
+        {
+          uri: 'devflow://captures/0123456789abcdef0123456789abcdef.png',
+          name: 'btn-L10.png',
+          mimeType: 'image/png',
+          title: 'button L10 캡처',
+        },
+      ],
+      images: [{ data: 'AAAA', mimeType: 'image/png' }],
+    });
+    assert.equal(bundleAtt.label, 'HTML 수정 지시 · 요소 3개');
+    assert.equal(bundleAtt.description, 'index.html · /repo/web/index.html (3개 요소 묶음)');
+
+    const blocks = buildModelContextBlocks([bundleAtt]);
+    assert.equal(blocks.length, 3);
+    assert.equal(blocks[0].type, 'text');
+    assert.deepEqual(blocks[1], {
+      type: 'resource_link',
+      uri: 'devflow://captures/0123456789abcdef0123456789abcdef.png',
+      name: 'btn-L10.png',
+      mimeType: 'image/png',
+      title: 'button L10 캡처',
+    });
+    assert.deepEqual(blocks[2], {
+      type: 'image',
+      data: 'AAAA',
+      mimeType: 'image/png',
+    });
   });
 });
 

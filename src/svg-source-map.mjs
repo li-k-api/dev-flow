@@ -211,7 +211,7 @@ function buildSvgPickerScriptBody(filePath) {
     return chain;
   }
 
-  function collectMetadata(el) {
+  function collectMetadata(el, append) {
     var startLine = Number(el.getAttribute('data-ag-line')) || 1;
     var endLine = Number(el.getAttribute('data-ag-end-line')) || startLine;
     var tagName = el.tagName || 'svg';
@@ -231,6 +231,17 @@ function buildSvgPickerScriptBody(filePath) {
       var val = el.getAttribute(attrNames[k]);
       if (val) attributes[attrNames[k]] = val.length > 48 ? val.slice(0, 45) + '...' : val;
     }
+    var styleKeys = ['fill','stroke','stroke-width','opacity','font-size','font-weight'];
+    var computedStyles = {};
+    try {
+      var cs = window.getComputedStyle(el);
+      for (var s = 0; s < styleKeys.length; s += 1) {
+        var sv = cs.getPropertyValue(styleKeys[s]);
+        if (sv) computedStyles[styleKeys[s]] = sv;
+      }
+    } catch (e) {}
+    var rect = el.getBoundingClientRect();
+    var boundingBox = { width: Math.round(rect.width), height: Math.round(rect.height) };
     var clone = el.cloneNode(false);
     if (clone && clone.removeAttribute) {
       clone.removeAttribute('data-ag-line');
@@ -250,7 +261,10 @@ function buildSvgPickerScriptBody(filePath) {
       textPreview: textPreview,
       attributes: attributes,
       outerSnippet: outerSnippet,
-      ancestors: collectAncestors(el)
+      ancestors: collectAncestors(el),
+      computedStyles: computedStyles,
+      boundingBox: boundingBox,
+      append: Boolean(append)
     };
   }
 
@@ -261,11 +275,11 @@ function buildSvgPickerScriptBody(filePath) {
     return el;
   }
 
-  function pickElement(el) {
+  function pickElement(el, append) {
     if (!el) return;
     selectedEl = el;
     syncOverlays();
-    window.parent.postMessage({ type: 'devflow-component-picked', payload: collectMetadata(el) }, '*');
+    window.parent.postMessage({ type: 'devflow-component-picked', payload: collectMetadata(el, append) }, '*');
   }
 
   if (stage) {
@@ -306,7 +320,7 @@ function buildSvgPickerScriptBody(filePath) {
       }
       ev.preventDefault();
       ev.stopPropagation();
-      pickElement(el);
+      pickElement(el, ev.shiftKey);
     }, true);
 
     stage.addEventListener('auxclick', function(ev) {

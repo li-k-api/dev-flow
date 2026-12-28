@@ -94,6 +94,9 @@ describe('html-source-map', () => {
     assert.match(doc, /devflow-find-clear/);
     assert.match(doc, /devflow-find-open/);
     assert.match(doc, /devflow-find-result/);
+    assert.match(doc, /computedStyles/);
+    assert.match(doc, /boundingBox/);
+    assert.match(doc, /ev\.shiftKey/);
     assert.match(doc, /addEventListener\('auxclick'/);
   });
 

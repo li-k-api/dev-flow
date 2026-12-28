@@ -565,6 +565,19 @@ export interface PickedHtmlComponent {
   attributes: Record<string, string>;
   outerSnippet: string;
   ancestors?: PickedElementAncestor[];
+  computedStyles?: Record<string, string>;
+  boundingBox?: { width: number; height: number };
+  append?: boolean;
+}
+
+export type ElementCaptureStatus = 'pending' | 'ready' | 'unsupported';
+
+export interface PickedElementEntry {
+  uid: string;
+  component: PickedHtmlComponent;
+  note: string;
+  captureDataUrl: string | null;
+  captureStatus: ElementCaptureStatus;
 }
 
 export interface WorkspaceSummary {

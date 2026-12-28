@@ -4,13 +4,11 @@ import {
   Copy,
   Crosshair,
   ExternalLink,
-  FileCode2,
   GitCommitHorizontal,
   Globe,
   History,
   Loader2,
   Maximize2,
-  MessageSquarePlus,
   Pencil,
   RefreshCw,
   Save,
@@ -29,30 +27,46 @@ import {
   formatRelativeBlameTime,
   lookupBlameCommit,
 } from '@/lib/blame-overlay';
+import type { ElementCaptureResult } from '@/lib/element-capture';
 import { formatLineRange, formatPickedComponentSummary } from '@/lib/html-picker';
-import { attachAndNotify, copyAndNotify, openNativeTabAndNotify } from '@/lib/notify';
+import {
+  attachAndNotify,
+  copyAndNotify,
+  dispatchPromptOrAttach,
+  openNativeTabAndNotify,
+  type PromptDeliveryMode,
+} from '@/lib/notify';
 import {
   ApiError,
   apiFetch,
   copyTextToClipboard,
   fetchRawAsDataUrl,
+  getHostMediaCapabilities,
   getUrlToken,
+  uploadCapture,
 } from '@/lib/sidecar';
 import { formatShortTime } from '@/lib/utils';
 import type {
   FileContentResponse,
   FileSaveResponse,
   GitBlameResponse,
+  PickedElementEntry,
   PickedHtmlComponent,
 } from '@/types';
 import {
   buildCodeSelectionAttachment,
   buildPickedElementAttachment,
+  buildPickedElementsBundleAttachment,
 } from '../../../../../../src/chat-context.mjs';
 import { parseChangedLines } from '../../../../../../src/diff-lines.mjs';
 import { tokenizeIssueReferences } from '../../../../../../src/issue-links.mjs';
+import {
+  filterConciseComputedStyles,
+  formatPickedElementsBundlePrompt,
+} from '../../../../../../src/picker-context.mjs';
 import { FileStatusBadge } from './FileBadges';
 import { HtmlPreviewPane } from './HtmlPreviewPane';
+import { PickedElementsDrawer } from './PickedElementsDrawer';
 import { type SvgBgMode, type SvgMeta, SvgPreviewPane } from './SvgPreviewPane';
 import { UnifiedDiffView } from './UnifiedDiffView';
 import { joinRootPath } from './utils';
@@ -111,7 +125,17 @@ export function FileDetailView({
   const [viewMode, setViewMode] = useState<ViewMode>('code');
   const [svgDiffMode, setSvgDiffMode] = useState<'visual' | 'text'>('visual');
   const [pickerEnabled, setPickerEnabled] = useState(false);
-  const [lastPicked, setLastPicked] = useState<PickedHtmlComponent | null>(null);
+  const [pickedEntries, setPickedEntries] = useState<PickedElementEntry[]>([]);
+  const [activePickedUid, setActivePickedUid] = useState<string | null>(null);
+  const [pickerMultiMode, setPickerMultiMode] = useState(false);
+  const [pickerIncludeCapture, setPickerIncludeCapture] = useState(true);
+  const [pickerSharedNote, setPickerSharedNote] = useState('');
+  const [pickerDeliveryMode, setPickerDeliveryMode] = useState<PromptDeliveryMode>('chat');
+  const [pickerSending, setPickerSending] = useState(false);
+  const pickerUidSeqRef = useRef(0);
+  const pickerMultiModeRef = useRef(pickerMultiMode);
+  pickerMultiModeRef.current = pickerMultiMode;
+  const lastPickedUidByKeyRef = useRef<Map<string, string>>(new Map());
   const [highlightRange, setHighlightRange] = useState<{ start: number; end: number } | null>(null);
   const [previewNonce, setPreviewNonce] = useState(0);
   const [mcpRawDataUrl, setMcpRawDataUrl] = useState<string>('');
@@ -167,7 +191,9 @@ export function FileDetailView({
       setContentError(null);
       if (!opts?.preserveViewMode) {
         setHighlightRange(null);
-        setLastPicked(null);
+        setPickedEntries([]);
+        setActivePickedUid(null);
+        setPickerSharedNote('');
         setPickerEnabled(false);
         setSvgZoom('fit');
         setSvgMeta(null);
@@ -666,19 +692,173 @@ export function FileDetailView({
   }, [resolvedFindIndex, findOpen, findQuery, findCaseSensitive, codeSearchable, diffSearchable]);
 
   const handleComponentPicked = useCallback(
-    async (picked: PickedHtmlComponent) => {
-      setLastPicked(picked);
-      const summary = formatPickedComponentSummary(picked, effectiveRoot);
-      const copied = await copyTextToClipboard(summary);
-      const rangeLabel = formatLineRange(picked.startLine, picked.endLine);
-      if (copied) {
-        onNotify(`${rangeLabel} <${picked.tagName}> 요약이 클립보드에 복사되었습니다.`);
+    async (rawPicked: PickedHtmlComponent) => {
+      const normalized: PickedHtmlComponent = {
+        ...rawPicked,
+        computedStyles: filterConciseComputedStyles(
+          rawPicked.computedStyles,
+          rawPicked.kind ?? 'html',
+        ),
+      };
+      pickerUidSeqRef.current += 1;
+      const uid = `el-${pickerUidSeqRef.current}`;
+      const capKey = `${normalized.filePath}:${normalized.startLine}:${normalized.endLine}:${normalized.selector}`;
+      lastPickedUidByKeyRef.current.set(capKey, uid);
+
+      const shouldAppend = Boolean(pickerMultiModeRef.current || normalized.append);
+      const isIframeHtml = Boolean(!mcpMode && normalized.kind !== 'svg');
+      const newEntry: PickedElementEntry = {
+        uid,
+        component: normalized,
+        note: '',
+        captureDataUrl: null,
+        captureStatus: isIframeHtml ? 'unsupported' : 'pending',
+      };
+
+      setPickedEntries((prev) => {
+        if (!shouldAppend) return [newEntry];
+        const exists = prev.findIndex(
+          (e) =>
+            e.component.startLine === normalized.startLine &&
+            e.component.selector === normalized.selector,
+        );
+        if (exists >= 0) {
+          const updated = [...prev];
+          updated[exists] = { ...newEntry, note: prev[exists].note };
+          return updated;
+        }
+        return [...prev, newEntry].slice(-10);
+      });
+      setActivePickedUid(uid);
+
+      const rangeLabel = formatLineRange(normalized.startLine, normalized.endLine);
+      if (shouldAppend) {
+        onNotify(`${rangeLabel} <${normalized.tagName}> 요소를 작업 목록에 담았습니다.`);
       } else {
-        onNotify('클립보드 복사에 실패했습니다. 하단 요약 바에서 다시 복사해 주세요.', true);
+        const summary = formatPickedComponentSummary(normalized, effectiveRoot);
+        const copied = await copyTextToClipboard(summary);
+        onNotify(
+          copied
+            ? `${rangeLabel} <${normalized.tagName}> 선택됨 (요약 복사됨)`
+            : `${rangeLabel} <${normalized.tagName}> 선택됨`,
+        );
       }
     },
-    [effectiveRoot, onNotify],
+    [effectiveRoot, mcpMode, onNotify],
   );
+
+  const handleCaptureReady = useCallback(
+    (picked: PickedHtmlComponent, result: ElementCaptureResult) => {
+      const capKey = `${picked.filePath}:${picked.startLine}:${picked.endLine}:${picked.selector}`;
+      const targetUid = lastPickedUidByKeyRef.current.get(capKey);
+      if (!targetUid) return;
+      setPickedEntries((prev) =>
+        prev.map((entry) => {
+          if (entry.uid !== targetUid) return entry;
+          if (result.ok && result.dataUrl) {
+            return { ...entry, captureDataUrl: result.dataUrl, captureStatus: 'ready' };
+          }
+          return { ...entry, captureDataUrl: null, captureStatus: 'unsupported' };
+        }),
+      );
+    },
+    [],
+  );
+
+  const handleDispatchPicked = useCallback(async () => {
+    if (pickedEntries.length === 0 || pickerSending) return;
+    setPickerSending(true);
+    try {
+      const captureUris: Array<string | null> = pickedEntries.map(() => null);
+      const resourceLinks: Array<{ uri: string; name: string; mimeType: string; title: string }> =
+        [];
+      const inlineImages: Array<{ data: string; mimeType: string }> = [];
+      const hostMedia = getHostMediaCapabilities();
+
+      if (mcpMode && pickerIncludeCapture) {
+        for (let idx = 0; idx < pickedEntries.length; idx += 1) {
+          const entry = pickedEntries[idx];
+          if (entry.captureStatus !== 'ready' || !entry.captureDataUrl) continue;
+          const dataUrl = entry.captureDataUrl;
+          const comma = dataUrl.indexOf(',');
+          const b64 = comma >= 0 ? dataUrl.slice(comma + 1) : '';
+          if (
+            (pickerDeliveryMode === 'attach' && hostMedia.contextImage) ||
+            (pickerDeliveryMode === 'chat' && hostMedia.messageImage)
+          ) {
+            inlineImages.push({ data: b64, mimeType: 'image/png' });
+          } else {
+            try {
+              const name = `${entry.component.tagName}-L${entry.component.startLine}.png`;
+              const uploaded = await uploadCapture(dataUrl, name);
+              captureUris[idx] = uploaded.uri;
+              resourceLinks.push({
+                uri: uploaded.uri,
+                name: uploaded.name,
+                mimeType: uploaded.mimeType,
+                title: `${entry.component.tagName} L${entry.component.startLine} 캡처`,
+              });
+            } catch {
+              // Fall back silently to text-only entry if capture upload fails.
+            }
+          }
+        }
+      }
+
+      const prompt = formatPickedElementsBundlePrompt(pickedEntries, {
+        rootPath: effectiveRoot,
+        sharedNote: pickerSharedNote,
+        captureUris,
+      });
+
+      const first = pickedEntries[0].component;
+      const lineRange = formatLineRange(first.startLine, first.endLine);
+      const attachment =
+        pickedEntries.length === 1
+          ? buildPickedElementAttachment({
+              rootPath: effectiveRoot,
+              filePath: first.filePath,
+              lineRange,
+              tagName: first.tagName,
+              id: first.id,
+              selector: first.selector,
+              kind: first.kind,
+              comment: prompt,
+              note: pickedEntries[0].note || pickerSharedNote,
+              resourceLinks: resourceLinks.length > 0 ? resourceLinks : undefined,
+              images: inlineImages.length > 0 ? inlineImages : undefined,
+            })
+          : buildPickedElementsBundleAttachment({
+              rootPath: effectiveRoot,
+              filePath: first.filePath,
+              kind: first.kind,
+              count: pickedEntries.length,
+              prompt,
+              resourceLinks: resourceLinks.length > 0 ? resourceLinks : undefined,
+              images: inlineImages.length > 0 ? inlineImages : undefined,
+            });
+
+      await dispatchPromptOrAttach({
+        delivery: pickerDeliveryMode,
+        prompt,
+        attachment,
+        label: attachment.label || `${first.filePath}:${lineRange} <${first.tagName}>`,
+        onNotify,
+        images: inlineImages.length > 0 ? inlineImages : undefined,
+      });
+    } finally {
+      setPickerSending(false);
+    }
+  }, [
+    pickedEntries,
+    pickerSending,
+    pickerIncludeCapture,
+    mcpMode,
+    pickerDeliveryMode,
+    effectiveRoot,
+    pickerSharedNote,
+    onNotify,
+  ]);
 
   const handleEscapePicker = useCallback(() => {
     setPickerEnabled(false);
@@ -1383,6 +1563,7 @@ export function FileDetailView({
                 ancestorPickRequest={svgAncestorPick}
                 onMetaChange={setSvgMeta}
                 onPick={(picked) => void handleComponentPicked(picked)}
+                onCaptureReady={handleCaptureReady}
                 onEscapePicker={handleEscapePicker}
                 onOpenCode={canShowCode ? () => setViewMode('code') : undefined}
               />
@@ -1429,6 +1610,7 @@ export function FileDetailView({
                 findActiveIndex={findActiveIndex}
                 onFindMatchCountChange={setReportedFindTotal}
                 onPick={(picked) => void handleComponentPicked(picked)}
+                onCaptureReady={handleCaptureReady}
                 onEscapePicker={handleEscapePicker}
                 onHasScriptsChange={setHtmlHasScripts}
               />
@@ -1448,125 +1630,56 @@ export function FileDetailView({
             </div>
           )}
 
-          {lastPicked ? (
-            <div className="shrink-0 space-y-2 border-t border-[var(--ui-border)] bg-[var(--ui-card)] px-3.5 py-2.5 text-xs">
-              {lastPicked.ancestors && lastPicked.ancestors.length > 1 ? (
-                <div className="flex flex-wrap items-center gap-1 text-[11px]">
-                  {lastPicked.ancestors.map((anc, idx) => {
-                    const isCurrent =
-                      anc.startLine === lastPicked.startLine &&
-                      anc.tagName.toLowerCase() === lastPicked.tagName.toLowerCase();
-                    return (
-                      <span
-                        key={`${anc.startLine}:${anc.tagName}:${idx}`}
-                        className="inline-flex items-center gap-1"
-                      >
-                        {idx > 0 ? <span className="text-[var(--ui-muted)]">›</span> : null}
-                        <button
-                          type="button"
-                          onClick={() => {
-                            setSvgAncestorPick((prev) => ({
-                              index: idx,
-                              seq: (prev?.seq ?? 0) + 1,
-                            }));
-                          }}
-                          className={`font-mono-code rounded px-1.5 py-0.5 cursor-pointer transition-colors ${
-                            isCurrent
-                              ? 'bg-[var(--ui-accent-soft)] font-semibold text-[var(--ui-primary)]'
-                              : 'text-[var(--ui-muted)] hover:bg-[var(--ui-hover)] hover:text-[var(--ui-fg)]'
-                          }`}
-                          title={`L${anc.startLine} 선택`}
-                        >
-                          {anc.tagName}
-                          {anc.id ? `#${anc.id}` : ''}
-                        </button>
-                      </span>
-                    );
-                  })}
-                </div>
-              ) : null}
-
-              <div className="flex items-start justify-between gap-2">
-                <div className="min-w-0 space-y-0.5">
-                  <div className="flex items-center gap-1.5 font-medium text-[var(--ui-fg)]">
-                    <span className="font-mono-code rounded bg-[var(--ui-accent-soft)] px-1.5 py-0.5 text-[11px] text-[var(--ui-primary)]">
-                      {formatLineRange(lastPicked.startLine, lastPicked.endLine)}
-                    </span>
-                    <span className="font-mono-code truncate text-[12px]">
-                      &lt;{lastPicked.tagName}
-                      {lastPicked.id ? `#${lastPicked.id}` : ''}
-                      {lastPicked.classes.length > 0
-                        ? `.${lastPicked.classes.slice(0, 2).join('.')}`
-                        : ''}
-                      &gt;
-                    </span>
-                  </div>
-                  <div className="font-mono-code truncate text-[11px] text-[var(--ui-muted)]">
-                    {lastPicked.selector}
-                    {lastPicked.textPreview ? ` · "${lastPicked.textPreview}"` : ''}
-                  </div>
-                </div>
-              </div>
-
-              <div className="flex flex-wrap items-center gap-1.5">
-                <Button
-                  type="button"
-                  variant="secondary"
-                  size="sm"
-                  onClick={async () => {
-                    const summary = formatPickedComponentSummary(lastPicked, effectiveRoot);
-                    const ok = await copyTextToClipboard(summary);
-                    onNotify(
-                      ok ? '요약본을 클립보드에 다시 복사했습니다.' : '복사에 실패했습니다.',
-                      !ok,
-                    );
-                  }}
-                >
-                  <Copy className="h-3 w-3" />
-                  다시 복사
-                </Button>
-                <Button
-                  type="button"
-                  variant="outline"
-                  size="sm"
-                  onClick={() => {
-                    setPickerEnabled(false);
-                    setHighlightRange({ start: lastPicked.startLine, end: lastPicked.endLine });
-                    setViewMode('code');
-                  }}
-                >
-                  <FileCode2 className="h-3 w-3" />
-                  코드 보기 (L{lastPicked.startLine})
-                </Button>
-                <Button
-                  type="button"
-                  variant="default"
-                  size="sm"
-                  onClick={async () => {
-                    const lineRange = formatLineRange(lastPicked.startLine, lastPicked.endLine);
-                    const comment = formatPickedComponentSummary(lastPicked, effectiveRoot);
-                    await attachAndNotify(
-                      buildPickedElementAttachment({
-                        rootPath: effectiveRoot,
-                        filePath: lastPicked.filePath,
-                        lineRange,
-                        tagName: lastPicked.tagName,
-                        id: lastPicked.id,
-                        selector: lastPicked.selector,
-                        kind: lastPicked.kind,
-                        comment,
-                      }),
-                      `${lastPicked.filePath}:${lineRange} <${lastPicked.tagName}>`,
-                      onNotify,
-                    );
-                  }}
-                >
-                  <MessageSquarePlus className="h-3 w-3" />
-                  채팅 첨부
-                </Button>
-              </div>
-            </div>
-          ) : null}
+          <PickedElementsDrawer
+            entries={pickedEntries}
+            activeUid={activePickedUid}
+            multiMode={pickerMultiMode}
+            includeCapture={pickerIncludeCapture}
+            sharedNote={pickerSharedNote}
+            deliveryMode={pickerDeliveryMode}
+            sending={pickerSending}
+            onToggleMultiMode={() => setPickerMultiMode((prev) => !prev)}
+            onSelectEntry={setActivePickedUid}
+            onRemoveEntry={(uid) => {
+              setPickedEntries((prev) => {
+                const next = prev.filter((e) => e.uid !== uid);
+                if (activePickedUid === uid) {
+                  setActivePickedUid(next[next.length - 1]?.uid ?? null);
+                }
+                return next;
+              });
+            }}
+            onClearAll={() => {
+              setPickedEntries([]);
+              setActivePickedUid(null);
+              setPickerSharedNote('');
+            }}
+            onToggleIncludeCapture={() => setPickerIncludeCapture((prev) => !prev)}
+            onChangeEntryNote={(uid, note) =>
+              setPickedEntries((prev) => prev.map((e) => (e.uid === uid ? { ...e, note } : e)))
+            }
+            onChangeSharedNote={setPickerSharedNote}
+            onChangeDeliveryMode={setPickerDeliveryMode}
+            onPickAncestor={
+              canPreviewSvg
+                ? (idx) => setSvgAncestorPick((prev) => ({ index: idx, seq: (prev?.seq ?? 0) + 1 }))
+                : undefined
+            }
+            onCopy={async () => {
+              const prompt = formatPickedElementsBundlePrompt(pickedEntries, {
+                rootPath: effectiveRoot,
+                sharedNote: pickerSharedNote,
+              });
+              const ok = await copyTextToClipboard(prompt);
+              onNotify(ok ? '요약본을 클립보드에 복사했습니다.' : '복사에 실패했습니다.', !ok);
+            }}
+            onViewCode={(startLine, endLine) => {
+              setPickerEnabled(false);
+              setHighlightRange({ start: startLine, end: endLine });
+              setViewMode('code');
+            }}
+            onDispatch={() => void handleDispatchPicked()}
+          />
         </div>
       ) : viewMode === 'preview' && canPreviewPane ? (
         <div className="flex min-h-0 flex-1 flex-col overflow-hidden">

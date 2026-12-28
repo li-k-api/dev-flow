@@ -132,6 +132,9 @@ describe('svg-source-map', () => {
     assert.ok(html.includes('devflow-component-picked'));
     assert.ok(html.includes('devflow-svg-view'));
     assert.ok(html.includes('devflow-svg-pick-ancestor'));
+    assert.ok(html.includes('computedStyles'));
+    assert.ok(html.includes('boundingBox'));
+    assert.ok(html.includes('ev.shiftKey'));
     assert.ok(html.includes("getAttribute('class')"));
     assert.match(html, /<path d="M0 0h24v24H0z" data-ag-line="1" data-ag-end-line="1"\s*\/>/);
   });

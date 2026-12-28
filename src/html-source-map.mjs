@@ -384,7 +384,7 @@ function buildPickerScript(filePath) {
     return parts.join(' > ');
   }
 
-  function collectMetadata(el) {
+  function collectMetadata(el, append) {
     var startLine = Number(el.getAttribute('data-ag-line')) || 1;
     var endLine = Number(el.getAttribute('data-ag-end-line')) || startLine;
     var tagName = el.tagName ? el.tagName.toLowerCase() : 'element';
@@ -400,6 +400,17 @@ function buildPickerScript(filePath) {
       var val = el.getAttribute(attrNames[k]);
       if (val) attributes[attrNames[k]] = val.length > 60 ? val.slice(0, 57) + '...' : val;
     }
+    var styleKeys = ['display','position','flex-direction','justify-content','align-items','gap','padding','margin','color','background-color','font-family','font-size','font-weight','line-height','text-align','border-radius','border','opacity'];
+    var computedStyles = {};
+    try {
+      var cs = window.getComputedStyle(el);
+      for (var s = 0; s < styleKeys.length; s += 1) {
+        var sv = cs.getPropertyValue(styleKeys[s]);
+        if (sv) computedStyles[styleKeys[s]] = sv;
+      }
+    } catch (e) {}
+    var rect = el.getBoundingClientRect();
+    var boundingBox = { width: Math.round(rect.width), height: Math.round(rect.height) };
     var clone = el.cloneNode(false);
     if (clone && clone.removeAttribute) {
       clone.removeAttribute('data-ag-line');
@@ -408,6 +419,7 @@ function buildPickerScript(filePath) {
     var outerSnippet = (clone && clone.outerHTML ? clone.outerHTML : '<' + tagName + '>').replace(/\\s+/g, ' ').trim();
     if (outerSnippet.length > 120) outerSnippet = outerSnippet.slice(0, 117) + '...';
     return {
+      kind: 'html',
       filePath: FILE_PATH,
       startLine: startLine,
       endLine: endLine,
@@ -417,7 +429,10 @@ function buildPickerScript(filePath) {
       selector: buildSelector(el),
       textPreview: textPreview,
       attributes: attributes,
-      outerSnippet: outerSnippet
+      outerSnippet: outerSnippet,
+      computedStyles: computedStyles,
+      boundingBox: boundingBox,
+      append: Boolean(append)
     };
   }
 
@@ -591,7 +606,7 @@ function buildPickerScript(filePath) {
     ev.stopImmediatePropagation();
     var target = ev.target && ev.target.closest ? ev.target.closest('[data-ag-line]') : null;
     if (!target || isInternal(target)) return;
-    var payload = collectMetadata(target);
+    var payload = collectMetadata(target, ev.shiftKey);
     window.parent.postMessage({ type: 'devflow-component-picked', payload: payload }, '*');
   }, true);
 

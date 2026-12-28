@@ -1,10 +1,24 @@
 export const ANTIGRAVITY_UI_META_KEY: 'com.google.antigravity/ui';
 
+export interface AttachmentResourceLink {
+  uri: string;
+  name: string;
+  mimeType?: string;
+  title?: string;
+}
+
+export interface AttachmentImage {
+  data: string;
+  mimeType: string;
+}
+
 export interface ChatAttachment {
   comment: string;
   label?: string;
   description?: string;
   groupLabel?: string;
+  resourceLinks?: AttachmentResourceLink[];
+  images?: AttachmentImage[];
 }
 
 export interface AntigravityContextUiMeta {
@@ -19,12 +33,31 @@ export interface ModelContextTextBlock {
   _meta?: Record<string, unknown>;
 }
 
+export interface ModelContextResourceLinkBlock {
+  type: 'resource_link';
+  uri: string;
+  name: string;
+  mimeType?: string;
+  title?: string;
+}
+
+export interface ModelContextImageBlock {
+  type: 'image';
+  data: string;
+  mimeType: string;
+}
+
+export type ModelContextBlock =
+  | ModelContextTextBlock
+  | ModelContextResourceLinkBlock
+  | ModelContextImageBlock;
+
 export function joinWorkspacePath(rootPath: string, relPath: string): string;
 export function getBaseName(filePath: string): string;
 export function buildModelContextBlocks(
   payloads: ChatAttachment[],
   options?: { groupLabel?: string },
-): ModelContextTextBlock[];
+): ModelContextBlock[];
 export function formatSelectionGroupLabel(targets: Array<{ type: 'dir' | 'file' }>): string;
 export function buildFileAttachment(input: {
   rootPath: string;
@@ -46,6 +79,18 @@ export function buildPickedElementAttachment(input: {
   selector?: string;
   kind?: 'html' | 'svg';
   comment: string;
+  note?: string;
+  resourceLinks?: AttachmentResourceLink[];
+  images?: AttachmentImage[];
+}): ChatAttachment;
+export function buildPickedElementsBundleAttachment(input: {
+  rootPath: string;
+  filePath: string;
+  kind?: 'html' | 'svg';
+  count: number;
+  prompt: string;
+  resourceLinks?: AttachmentResourceLink[];
+  images?: AttachmentImage[];
 }): ChatAttachment;
 export function buildDiffActionAttachment(input: {
   kind: 'commit-draft' | 'review' | 'conflict-help';

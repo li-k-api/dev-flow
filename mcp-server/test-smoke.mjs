@@ -244,6 +244,31 @@ try {
   assert.equal(badPathRes.structuredContent.ok, false);
   assert.equal(badPathRes.structuredContent.status, 400);
 
+  // Test ephemeral PNG capture upload via devflow_rpc and MCP resources/read
+  const tinyPngB64 =
+    'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNkYAAAAAYAAjCB0C8AAAAASUVORK5CYII=';
+  const uploadCapRes = await rpc('tools/call', {
+    name: 'devflow_rpc',
+    arguments: {
+      method: 'POST',
+      path: '/api/captures',
+      body: {
+        dataUrl: `data:image/png;base64,${tinyPngB64}`,
+        name: 'smoke.png',
+      },
+    },
+  });
+  assert.equal(uploadCapRes.structuredContent.ok, true);
+  assert.match(
+    uploadCapRes.structuredContent.data.uri,
+    /^devflow:\/\/captures\/[0-9a-f]{32}\.png$/,
+  );
+  const readCapRes = await rpc('resources/read', {
+    uri: uploadCapRes.structuredContent.data.uri,
+  });
+  assert.equal(readCapRes.contents[0].mimeType, 'image/png');
+  assert.equal(readCapRes.contents[0].blob, tinyPngB64);
+
   // Test model-visible context tool: default (no memo content), memoId, includeMemoContent, branchIssueNumber
   const saveMemosRes = await rpc('tools/call', {
     name: 'devflow_rpc',

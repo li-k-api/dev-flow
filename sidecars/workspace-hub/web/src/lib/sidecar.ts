@@ -371,8 +371,43 @@ export async function openInNativeFileTab(
   }
 }
 
+export interface CaptureUploadResponse {
+  id: string;
+  uri: string;
+  name: string;
+  mimeType: string;
+  size: number;
+}
+
+export function getHostMediaCapabilities(): {
+  contextImage: boolean;
+  contextResourceLink: boolean;
+  messageImage: boolean;
+} {
+  if (!mcpConnected || !mcpApp) {
+    return { contextImage: false, contextResourceLink: false, messageImage: false };
+  }
+  const caps = mcpApp.getHostCapabilities() as Record<string, Record<string, unknown>> | undefined;
+  return {
+    contextImage: Boolean(caps?.updateModelContext?.image),
+    contextResourceLink: Boolean(caps?.updateModelContext?.resourceLink),
+    messageImage: Boolean(caps?.message?.image),
+  };
+}
+
+export async function uploadCapture(
+  dataUrl: string,
+  name?: string,
+): Promise<CaptureUploadResponse> {
+  return apiFetch<CaptureUploadResponse>('/api/captures', {
+    method: 'POST',
+    body: JSON.stringify({ dataUrl, name }),
+  });
+}
+
 export async function sendMessageToCurrentChat(
   prompt: string,
+  options?: { images?: Array<{ data: string; mimeType: string }> },
 ): Promise<{ ok: boolean; unsupported?: boolean; error?: string }> {
   if (!mcpConnected || !mcpApp) {
     return {
@@ -390,9 +425,15 @@ export async function sendMessageToCurrentChat(
     };
   }
   try {
+    const content: Array<Record<string, unknown>> = [{ type: 'text', text: prompt }];
+    if (options?.images?.length && (caps.message as Record<string, unknown>).image) {
+      for (const img of options.images) {
+        content.push({ type: 'image', data: img.data, mimeType: img.mimeType });
+      }
+    }
     const res = await mcpApp.sendMessage({
       role: 'user',
-      content: [{ type: 'text', text: prompt }],
+      content,
     } as Parameters<App['sendMessage']>[0]);
     if (res?.isError) {
       return { ok: false, error: '현재 채팅으로 메시지를 전송하지 못했습니다.' };

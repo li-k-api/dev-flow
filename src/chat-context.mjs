@@ -45,7 +45,7 @@ export function buildModelContextBlocks(payloads, options = {}) {
       `항목 ${payloads.length}개`
     : '';
 
-  return payloads.map((item) => {
+  const blocks = payloads.map((item) => {
     const uiMeta = {};
     if (item?.label?.trim()) {
       uiMeta.label = item.label.trim();
@@ -70,6 +70,34 @@ export function buildModelContextBlocks(payloads, options = {}) {
       text: item.comment,
     };
   });
+
+  // Append optional MCP resource_link / image blocks attached to items.
+  for (const item of payloads) {
+    if (Array.isArray(item?.resourceLinks)) {
+      for (const link of item.resourceLinks) {
+        if (!link?.uri || !link?.name) continue;
+        blocks.push({
+          type: 'resource_link',
+          uri: link.uri,
+          name: link.name,
+          ...(link.mimeType ? { mimeType: link.mimeType } : {}),
+          ...(link.title ? { title: link.title } : {}),
+        });
+      }
+    }
+    if (Array.isArray(item?.images)) {
+      for (const img of item.images) {
+        if (!img?.data || !img?.mimeType) continue;
+        blocks.push({
+          type: 'image',
+          data: img.data,
+          mimeType: img.mimeType,
+        });
+      }
+    }
+  }
+
+  return blocks;
 }
 
 /**
@@ -141,15 +169,56 @@ export function buildPickedElementAttachment({
   selector,
   kind,
   comment,
+  note,
+  resourceLinks,
+  images,
 }) {
   const fullPath = joinWorkspacePath(rootPath, filePath);
   const baseName = getBaseName(filePath);
   const tagChip = `<${tagName}${id ? `#${id}` : ''}>`;
   const kindLabel = kind === 'svg' ? 'SVG 요소' : 'HTML 요소';
+  const noteSuffix =
+    typeof note === 'string' && note.trim() ? ` · "${note.trim().slice(0, 32)}"` : '';
   return {
     comment,
     label: `${baseName}:${lineRange} ${tagChip}`,
-    description: `${kindLabel} · ${fullPath}:${lineRange}${selector ? ` (${selector})` : ''}`,
+    description: `${kindLabel} · ${fullPath}:${lineRange}${selector ? ` (${selector})` : ''}${noteSuffix}`,
+    ...(Array.isArray(resourceLinks) && resourceLinks.length > 0 ? { resourceLinks } : {}),
+    ...(Array.isArray(images) && images.length > 0 ? { images } : {}),
+  };
+}
+
+/**
+ * Build a chat attachment descriptor for a bundle of 2+ picked HTML/SVG elements.
+ *
+ * @param {{
+ *   rootPath: string,
+ *   filePath: string,
+ *   kind?: 'html' | 'svg',
+ *   count: number,
+ *   prompt: string,
+ *   resourceLinks?: Array<{ uri: string, name: string, mimeType?: string, title?: string }>,
+ *   images?: Array<{ data: string, mimeType: string }>,
+ * }} input
+ */
+export function buildPickedElementsBundleAttachment({
+  rootPath,
+  filePath,
+  kind,
+  count,
+  prompt,
+  resourceLinks,
+  images,
+}) {
+  const fullPath = joinWorkspacePath(rootPath, filePath);
+  const baseName = getBaseName(filePath);
+  const kindLabel = kind === 'svg' ? 'SVG' : 'HTML';
+  return {
+    comment: prompt,
+    label: `${kindLabel} 수정 지시 · 요소 ${count}개`,
+    description: `${baseName} · ${fullPath} (${count}개 요소 묶음)`,
+    ...(Array.isArray(resourceLinks) && resourceLinks.length > 0 ? { resourceLinks } : {}),
+    ...(Array.isArray(images) && images.length > 0 ? { images } : {}),
   };
 }
 
