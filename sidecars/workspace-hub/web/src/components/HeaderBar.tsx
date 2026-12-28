@@ -6,6 +6,7 @@ import {
   Lock,
   RefreshCw,
   Search,
+  SlidersHorizontal,
   Trash2,
 } from 'lucide-react';
 import { useRef, useState } from 'react';
@@ -25,8 +26,10 @@ interface HeaderBarProps {
   followsPanelConversation?: boolean;
   loading: boolean;
   deletingWorkspacePath?: string | null;
+  presetCustomized?: boolean;
   onRefresh: () => void;
   onOpenCommandPalette?: () => void;
+  onOpenPresetDialog?: () => void;
   onSelectWorkspace: (nextPath: string) => void;
   onDeleteWorkspace?: (targetPath: string) => void;
   onEnableAutoFollow?: () => void;
@@ -43,8 +46,10 @@ export function HeaderBar({
   followsPanelConversation = false,
   loading,
   deletingWorkspacePath = null,
+  presetCustomized = false,
   onRefresh,
   onOpenCommandPalette,
+  onOpenPresetDialog,
   onSelectWorkspace,
   onDeleteWorkspace,
   onEnableAutoFollow,
@@ -212,6 +217,25 @@ export function HeaderBar({
                     </div>
                   </div>
                 ) : null}
+
+                {repoPath && onOpenPresetDialog ? (
+                  <div className="mt-2 border-t border-[var(--ui-border)] pt-2">
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setWsMenuOpen(false);
+                        onOpenPresetDialog();
+                      }}
+                      className="flex w-full items-center gap-1.5 rounded px-2 py-1.5 text-left text-[11.5px] font-medium text-[var(--ui-soft)] transition-colors hover:bg-[var(--ui-hover)] hover:text-[var(--ui-fg)] cursor-pointer"
+                    >
+                      <SlidersHorizontal className="h-3.5 w-3.5 text-[var(--ui-primary)]" />
+                      <span>현재 워크스페이스 프리셋 설정…</span>
+                      {presetCustomized ? (
+                        <span className="ml-auto h-1.5 w-1.5 rounded-full bg-[var(--ui-primary)]" />
+                      ) : null}
+                    </button>
+                  </div>
+                ) : null}
               </div>
             ) : null}
           </div>
@@ -248,6 +272,29 @@ export function HeaderBar({
                 {isMac ? '⌘K' : 'Ctrl+K'}
               </kbd>
             </button>
+          ) : null}
+          {onOpenPresetDialog && repoPath ? (
+            <Button
+              type="button"
+              variant="ghost"
+              size="icon"
+              onClick={onOpenPresetDialog}
+              title={
+                presetCustomized
+                  ? '워크스페이스 프리셋 설정 (커스텀 적용 중)'
+                  : '워크스페이스 프리셋 설정'
+              }
+              aria-label="워크스페이스 프리셋 설정"
+              className="relative"
+            >
+              <SlidersHorizontal className="h-3.5 w-3.5" />
+              {presetCustomized ? (
+                <span
+                  aria-hidden="true"
+                  className="absolute right-1.5 top-1.5 h-1.5 w-1.5 rounded-full bg-[var(--ui-primary)]"
+                />
+              ) : null}
+            </Button>
           ) : null}
           <Button
             type="button"

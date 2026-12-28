@@ -96,6 +96,7 @@ interface FileDetailViewProps {
   /** Whether the File tab is visible; keyboard shortcuts only apply then. */
   isActive: boolean;
   mcpMode: boolean;
+  defaultDeliveryMode?: PromptDeliveryMode;
   canJumpToIssue?: boolean;
   onJumpToIssue?: (issueNumber: number, targetSubRepoPath?: string | null) => void;
   onJumpToCommit?: (sha: string, targetSubRepoPath?: string | null) => void;
@@ -113,6 +114,7 @@ export function FileDetailView({
   diffBase,
   isActive,
   mcpMode,
+  defaultDeliveryMode = 'chat',
   canJumpToIssue = false,
   onJumpToIssue,
   onJumpToCommit,
@@ -130,7 +132,11 @@ export function FileDetailView({
   const [pickerMultiMode, setPickerMultiMode] = useState(false);
   const [pickerIncludeCapture, setPickerIncludeCapture] = useState(true);
   const [pickerSharedNote, setPickerSharedNote] = useState('');
-  const [pickerDeliveryMode, setPickerDeliveryMode] = useState<PromptDeliveryMode>('chat');
+  const [pickerDeliveryMode, setPickerDeliveryMode] =
+    useState<PromptDeliveryMode>(defaultDeliveryMode);
+  useEffect(() => {
+    setPickerDeliveryMode(defaultDeliveryMode);
+  }, [defaultDeliveryMode]);
   const [pickerSending, setPickerSending] = useState(false);
   const pickerUidSeqRef = useRef(0);
   const pickerMultiModeRef = useRef(pickerMultiMode);

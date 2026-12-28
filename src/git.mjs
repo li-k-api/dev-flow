@@ -268,11 +268,66 @@ export function createGitClient(runner = defaultGitRunner) {
   }
 
   /**
+   * List local and remote branch short names for branch-rule suggestions.
+   */
+  async function listBranches(repoPath) {
+    const raw = await runGitRaw(repoPath, [
+      'for-each-ref',
+      '--sort=-committerdate',
+      '--format=%(refname)%1f%(refname:short)',
+      'refs/heads',
+      'refs/remotes',
+    ]).catch(() => '');
+    const local = [];
+    const remote = [];
+    const seenLocal = new Set();
+    const seenRemote = new Set();
+    const all = [];
+    const seenAll = new Set();
+
+    for (const rawLine of (raw || '').split(/\r?\n/)) {
+      const line = rawLine.trim();
+      if (!line) continue;
+      const [fullRef = '', shortRef = ''] = line.split('\x1f');
+      if (!fullRef || !shortRef || fullRef.endsWith('/HEAD')) continue;
+      if (fullRef.startsWith('refs/remotes/')) {
+        if (!seenRemote.has(shortRef)) {
+          seenRemote.add(shortRef);
+          remote.push(shortRef);
+        }
+        const stripped = shortRef.startsWith('origin/') ? shortRef.slice('origin/'.length) : '';
+        if (stripped && !seenAll.has(stripped)) {
+          seenAll.add(stripped);
+          all.push(stripped);
+        }
+      } else {
+        if (!seenLocal.has(shortRef)) {
+          seenLocal.add(shortRef);
+          local.push(shortRef);
+        }
+        if (!seenAll.has(shortRef)) {
+          seenAll.add(shortRef);
+          all.push(shortRef);
+        }
+      }
+    }
+    return { local, remote, all };
+  }
+
+  /**
    * Fetch topological commit graph with full ref decorations.
    */
   async function getGitGraph(
     repoPath,
-    { limit = 30, scope = 'all', tag = null, prevTag = null, fromTag = null, branch = null } = {},
+    {
+      limit = 30,
+      scope = 'all',
+      tag = null,
+      prevTag = null,
+      fromTag = null,
+      branch = null,
+      branchRules = null,
+    } = {},
   ) {
     const safeLimit = normalizeGraphLimit(limit);
     let targetRefs = [scope === 'all' ? '--all' : 'HEAD'];
@@ -289,24 +344,53 @@ export function createGitClient(runner = defaultGitRunner) {
       isCustomRange = true;
     } else if (fromTag) {
       validateGitRef(fromTag, 'fromTag');
-      const releaseRefsRaw = await runGitOrNull(repoPath, [
-        'for-each-ref',
-        '--format=%(refname:short)',
-        'refs/heads/main',
-        'refs/heads/master',
-        'refs/heads/dev',
-        'refs/heads/develop',
-        'refs/remotes/origin/main',
-        'refs/remotes/origin/master',
-        'refs/remotes/origin/dev',
-        'refs/remotes/origin/develop',
-      ]);
-      const releaseRefs = releaseRefsRaw
-        ? releaseRefsRaw
-            .split(/\r?\n/)
-            .map((line) => line.trim())
-            .filter(Boolean)
-        : [];
+      const customRefSpecs = [];
+      for (const rawName of [branchRules?.mainBranch, branchRules?.devBranch]) {
+        if (typeof rawName !== 'string' || !rawName.trim()) continue;
+        const clean = rawName.trim().replace(/^refs\/heads\//, '');
+        if (!clean || !SAFE_GIT_REF_RE.test(clean)) continue;
+        if (clean.startsWith('origin/')) {
+          customRefSpecs.push(`refs/remotes/${clean}`);
+          customRefSpecs.push(`refs/heads/${clean.slice('origin/'.length)}`);
+        } else {
+          customRefSpecs.push(`refs/heads/${clean}`);
+          customRefSpecs.push(`refs/remotes/origin/${clean}`);
+        }
+      }
+      let releaseRefs = [];
+      if (customRefSpecs.length > 0) {
+        const customRefsRaw = await runGitOrNull(repoPath, [
+          'for-each-ref',
+          '--format=%(refname:short)',
+          ...Array.from(new Set(customRefSpecs)),
+        ]);
+        releaseRefs = customRefsRaw
+          ? customRefsRaw
+              .split(/\r?\n/)
+              .map((line) => line.trim())
+              .filter(Boolean)
+          : [];
+      }
+      if (releaseRefs.length === 0) {
+        const releaseRefsRaw = await runGitOrNull(repoPath, [
+          'for-each-ref',
+          '--format=%(refname:short)',
+          'refs/heads/main',
+          'refs/heads/master',
+          'refs/heads/dev',
+          'refs/heads/develop',
+          'refs/remotes/origin/main',
+          'refs/remotes/origin/master',
+          'refs/remotes/origin/dev',
+          'refs/remotes/origin/develop',
+        ]);
+        releaseRefs = releaseRefsRaw
+          ? releaseRefsRaw
+              .split(/\r?\n/)
+              .map((line) => line.trim())
+              .filter(Boolean)
+          : [];
+      }
       targetRefs = releaseRefs.length > 0 ? [...releaseRefs, `^${fromTag}`] : [`${fromTag}..HEAD`];
       isCustomRange = true;
     } else if (branch) {
@@ -366,7 +450,7 @@ export function createGitClient(runner = defaultGitRunner) {
   /**
    * Build release tag ownership and issue-commit index from local Git history.
    */
-  async function getIssueGitIndex(repoPath, { maxCommits = 1000 } = {}) {
+  async function getIssueGitIndex(repoPath, { maxCommits = 1000, branchRules = null } = {}) {
     const num = Number(maxCommits);
     const safeMax = Number.isFinite(num) && num > 0 ? Math.min(Math.trunc(num), 2000) : 1000;
 
@@ -462,7 +546,7 @@ export function createGitClient(runner = defaultGitRunner) {
       commits.push({ ...base, body });
     }
 
-    return buildIssueGitIndex({ commits, tags, branches, headSha });
+    return buildIssueGitIndex({ commits, tags, branches, headSha, branchRules });
   }
 
   /**
@@ -878,33 +962,96 @@ export function createGitClient(runner = defaultGitRunner) {
     return best ? best.ref : existing[0].ref;
   }
 
+  function expandBranchCandidates(rawName) {
+    if (typeof rawName !== 'string') return [];
+    const clean = rawName.trim().replace(/^refs\/heads\//, '');
+    if (!clean || !SAFE_GIT_REF_RE.test(clean)) return [];
+    if (clean.startsWith('origin/')) {
+      return [clean, clean.slice('origin/'.length)];
+    }
+    return [clean, `origin/${clean}`];
+  }
+
   /**
-   * Branch to compare a feature branch against: picks the candidate with the closest merge-base
-   * to HEAD, preferring dev/develop for non-dev/non-main branches and main/master for dev/develop.
+   * Resolve base ref along with metadata indicating whether a workspace preset rule matched
+   * or safely fell back to automatic detection.
    */
-  async function resolveBaseRef(repoPath, currentBranch) {
+  async function resolveBaseRefDetail(repoPath, currentBranch, { branchRules = null } = {}) {
     const branch =
       currentBranch === undefined
         ? await runGitOrNull(repoPath, ['rev-parse', '--abbrev-ref', 'HEAD'])
         : currentBranch;
+    const dedupe = (list) => Array.from(new Set(list.filter(Boolean)));
+    const customDev =
+      typeof branchRules?.devBranch === 'string' && branchRules.devBranch.trim()
+        ? branchRules.devBranch.trim().replace(/^refs\/heads\//, '')
+        : null;
+    const customMain =
+      typeof branchRules?.mainBranch === 'string' && branchRules.mainBranch.trim()
+        ? branchRules.mainBranch.trim().replace(/^refs\/heads\//, '')
+        : null;
+    const hasCustomRules = Boolean(customDev || customMain);
+
+    const isDevBranch = customDev
+      ? branch === customDev || (customDev.startsWith('origin/') && branch === customDev.slice(7))
+      : branch === 'dev' || branch === 'develop';
+    const isMainBranch = customMain
+      ? branch === customMain ||
+        (customMain.startsWith('origin/') && branch === customMain.slice(7))
+      : branch === 'main' || branch === 'master';
+
+    if (hasCustomRules) {
+      if (isDevBranch && customMain) {
+        const presetMatch = await pickClosestBaseRef(repoPath, expandBranchCandidates(customMain));
+        if (presetMatch) {
+          return { baseRef: presetMatch, baseRefSource: 'preset', presetFallback: false };
+        }
+      } else if (isMainBranch && customMain) {
+        const presetMatch = await pickClosestBaseRef(repoPath, expandBranchCandidates(customMain));
+        if (presetMatch) {
+          return { baseRef: presetMatch, baseRefSource: 'preset', presetFallback: false };
+        }
+      } else if (!isDevBranch && !isMainBranch) {
+        const devCandidates = expandBranchCandidates(customDev);
+        if (devCandidates.length > 0) {
+          const devMatch = await pickClosestBaseRef(repoPath, devCandidates);
+          if (devMatch) {
+            return { baseRef: devMatch, baseRefSource: 'preset', presetFallback: false };
+          }
+        }
+        const mainCandidates = expandBranchCandidates(customMain);
+        if (mainCandidates.length > 0) {
+          const mainMatch = await pickClosestBaseRef(repoPath, mainCandidates);
+          if (mainMatch) {
+            return { baseRef: mainMatch, baseRefSource: 'preset', presetFallback: false };
+          }
+        }
+      }
+    }
+
     const originHead = await runGitOrNull(repoPath, [
       'symbolic-ref',
       '--quiet',
       '--short',
       'refs/remotes/origin/HEAD',
     ]);
-    const isDevBranch = branch === 'dev' || branch === 'develop';
-    const isMainBranch = branch === 'main' || branch === 'master';
-    const dedupe = (list) => Array.from(new Set(list.filter(Boolean)));
+    const presetFallback = Boolean(
+      (isDevBranch && customMain) ||
+        (isMainBranch && customMain) ||
+        (!isDevBranch && !isMainBranch && hasCustomRules),
+    );
 
     if (isDevBranch) {
       const primary = dedupe([originHead, 'origin/main', 'origin/master', 'main', 'master']).filter(
         (ref) => !DEV_BASE_REFS.has(ref),
       );
       const primaryMatch = await pickClosestBaseRef(repoPath, primary);
-      if (primaryMatch) return primaryMatch;
+      if (primaryMatch) {
+        return { baseRef: primaryMatch, baseRefSource: 'auto', presetFallback };
+      }
       const fallback = dedupe([originHead, 'origin/dev', 'origin/develop', 'dev', 'develop']);
-      return pickClosestBaseRef(repoPath, fallback);
+      const fallbackMatch = await pickClosestBaseRef(repoPath, fallback);
+      return { baseRef: fallbackMatch, baseRefSource: 'auto', presetFallback };
     }
 
     const candidates = isMainBranch
@@ -920,7 +1067,8 @@ export function createGitClient(runner = defaultGitRunner) {
           'main',
           'master',
         ]);
-    return pickClosestBaseRef(repoPath, candidates);
+    const autoMatch = await pickClosestBaseRef(repoPath, candidates);
+    return { baseRef: autoMatch, baseRefSource: 'auto', presetFallback };
   }
 
   /**
@@ -928,12 +1076,18 @@ export function createGitClient(runner = defaultGitRunner) {
    * its commits plus uncommitted and untracked work (what its pull request will show
    * once everything is committed). Statuses use the working-tree letters.
    */
-  async function getBranchChanges(repoPath) {
+  async function getBranchChanges(repoPath, { branchRules = null } = {}) {
     const branch = await runGitOrNull(repoPath, ['rev-parse', '--abbrev-ref', 'HEAD']);
-    const baseRef = await resolveBaseRef(repoPath, branch);
+    const { baseRef, baseRefSource, presetFallback } = await resolveBaseRefDetail(
+      repoPath,
+      branch,
+      { branchRules },
+    );
     if (!baseRef) {
       return {
         baseRef: null,
+        baseRefSource,
+        presetFallback,
         mergeBase: null,
         branch,
         commitCount: 0,
@@ -945,6 +1099,8 @@ export function createGitClient(runner = defaultGitRunner) {
     if (!mergeBase) {
       return {
         baseRef,
+        baseRefSource,
+        presetFallback,
         mergeBase: null,
         branch,
         commitCount: 0,
@@ -1023,6 +1179,8 @@ export function createGitClient(runner = defaultGitRunner) {
     const commitCount = Number(commitCountRaw);
     return {
       baseRef,
+      baseRefSource,
+      presetFallback,
       mergeBase,
       branch,
       commitCount: Number.isFinite(commitCount) ? commitCount : 0,
@@ -1140,7 +1298,13 @@ export function createGitClient(runner = defaultGitRunner) {
    */
   async function getDiffBundle(
     repoPath,
-    { mode = 'auto', excludeTests = false, maxFileBytes = 6000, maxTotalBytes = 32000 } = {},
+    {
+      mode = 'auto',
+      excludeTests = false,
+      maxFileBytes = 6000,
+      maxTotalBytes = 32000,
+      branchRules = null,
+    } = {},
   ) {
     const safeMode =
       mode === 'staged' || mode === 'working' || mode === 'branch' || mode === 'auto'
@@ -1183,7 +1347,7 @@ export function createGitClient(runner = defaultGitRunner) {
     }
 
     const branch = await runGitOrNull(repoPath, ['rev-parse', '--abbrev-ref', 'HEAD']);
-    const branchIssueNumber = extractIssueNumberFromBranch(branch);
+    const branchIssueNumber = extractIssueNumberFromBranch(branch, { branchRules });
 
     let resolvedMode = safeMode;
     let baseRef = null;
@@ -1192,7 +1356,7 @@ export function createGitClient(runner = defaultGitRunner) {
     let diffBase = null;
 
     if (safeMode === 'branch') {
-      const bc = await getBranchChanges(repoPath);
+      const bc = await getBranchChanges(repoPath, { branchRules });
       baseRef = bc.baseRef;
       diffBase = bc.mergeBase;
       const allBranchFiles = bc.files || [];
@@ -1559,6 +1723,7 @@ export function createGitClient(runner = defaultGitRunner) {
   return {
     resolveGitRepo,
     discoverSubRepos,
+    listBranches,
     getGitGraph,
     getIssueGitIndex,
     getCommitDetail,

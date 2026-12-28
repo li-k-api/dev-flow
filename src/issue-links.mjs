@@ -33,13 +33,29 @@ function toSafeIssueNumber(rawDigits) {
   return Number.isSafeInteger(num) && num > 0 ? num : null;
 }
 
+function isIgnoredBranchName(cleanBranch, branchRules) {
+  if (IGNORED_BRANCHES.has(cleanBranch)) return true;
+  if (!branchRules || typeof branchRules !== 'object') return false;
+  const devBranch =
+    typeof branchRules.devBranch === 'string' && branchRules.devBranch.trim()
+      ? stripBranchPrefix(branchRules.devBranch)
+      : '';
+  const mainBranch =
+    typeof branchRules.mainBranch === 'string' && branchRules.mainBranch.trim()
+      ? stripBranchPrefix(branchRules.mainBranch)
+      : '';
+  return Boolean(
+    (devBranch && cleanBranch === devBranch) || (mainBranch && cleanBranch === mainBranch),
+  );
+}
+
 /**
  * Extract a GitHub issue number from a Git branch name (e.g. feat/meal-time-settings-54 -> 54).
  */
-export function extractIssueNumberFromBranch(branchName) {
+export function extractIssueNumberFromBranch(branchName, options = {}) {
   if (typeof branchName !== 'string' || !branchName.trim()) return null;
   const clean = stripBranchPrefix(branchName);
-  if (!clean || IGNORED_BRANCHES.has(clean)) return null;
+  if (!clean || isIgnoredBranchName(clean, options?.branchRules)) return null;
   if (RELEASE_OR_VERSION_BRANCH_RE.test(clean)) return null;
 
   const hashMatch = clean.match(ISSUE_HASH_SINGLE_RE);
@@ -123,10 +139,31 @@ const RELEASE_TARGET_REFS = new Set([
   'origin/develop',
 ]);
 
-function isMainOrHeadRef(ref) {
-  if (!ref) return false;
+function buildCustomReleaseRefs(branchRules) {
+  const refs = new Set();
+  if (!branchRules || typeof branchRules !== 'object') return refs;
+  for (const raw of [branchRules.devBranch, branchRules.mainBranch]) {
+    if (typeof raw !== 'string') continue;
+    const trimmed = raw.trim();
+    if (!trimmed) continue;
+    const stripped = stripBranchPrefix(trimmed);
+    refs.add(trimmed);
+    if (stripped) {
+      refs.add(stripped);
+      refs.add(`origin/${stripped}`);
+    }
+  }
+  return refs;
+}
+
+function isRefInSet(ref, refSet) {
+  if (!ref || refSet.size === 0) return false;
   if (ref.type !== 'branch' && ref.type !== 'remote') return false;
-  return RELEASE_TARGET_REFS.has(ref.name);
+  return refSet.has(ref.name);
+}
+
+function isMainOrHeadRef(ref) {
+  return isRefInSet(ref, RELEASE_TARGET_REFS);
 }
 
 /**
@@ -137,6 +174,7 @@ export function buildIssueGitIndex({
   tags = [],
   branches = [],
   headSha = null,
+  branchRules = null,
 } = {}) {
   const commitList = Array.isArray(commits) ? commits : [];
   const tagList = Array.isArray(tags) ? tags : [];
@@ -146,10 +184,20 @@ export function buildIssueGitIndex({
     if (c?.sha) commitMap.set(c.sha, c);
   }
 
+  const customReleaseRefs = buildCustomReleaseRefs(branchRules);
   const mainTips = new Set();
-  for (const c of commitList) {
-    if ((c.refs || []).some(isMainOrHeadRef)) {
-      mainTips.add(c.sha);
+  if (customReleaseRefs.size > 0) {
+    for (const c of commitList) {
+      if ((c.refs || []).some((ref) => isRefInSet(ref, customReleaseRefs))) {
+        mainTips.add(c.sha);
+      }
+    }
+  }
+  if (mainTips.size === 0) {
+    for (const c of commitList) {
+      if ((c.refs || []).some(isMainOrHeadRef)) {
+        mainTips.add(c.sha);
+      }
     }
   }
   if (mainTips.size === 0) {
@@ -229,7 +277,7 @@ export function buildIssueGitIndex({
     }
     for (const ref of c.refs || []) {
       if (ref.type === 'branch' || ref.type === 'remote') {
-        addNum(extractIssueNumberFromBranch(ref.name));
+        addNum(extractIssueNumberFromBranch(ref.name, { branchRules }));
       }
     }
 
@@ -264,7 +312,7 @@ export function buildIssueGitIndex({
   const issueToBranches = new Map();
   for (const b of branchList) {
     if (!b?.name) continue;
-    const num = extractIssueNumberFromBranch(b.name);
+    const num = extractIssueNumberFromBranch(b.name, { branchRules });
     if (num === null) continue;
     let mapByKey = issueToBranches.get(num);
     if (!mapByKey) {

@@ -1460,4 +1460,79 @@ describe('git & github adapters', () => {
       rmSync(repoDir, { recursive: true, force: true });
     }
   });
+
+  it('applies custom branchRules to getBranchChanges, listBranches, and falls back safely when missing', async () => {
+    const repoDir = realpathSync(mkdtempSync(join(tmpdir(), 'git-branch-rules-')));
+    const git = createGitClient();
+    const run = (args) =>
+      execFileSync('git', args, {
+        cwd: repoDir,
+        encoding: 'utf-8',
+        env: {
+          ...process.env,
+          GIT_AUTHOR_NAME: 'Test',
+          GIT_AUTHOR_EMAIL: 't@example.com',
+          GIT_COMMITTER_NAME: 'Test',
+          GIT_COMMITTER_EMAIL: 't@example.com',
+        },
+      });
+
+    try {
+      run(['init', '-b', 'prod']);
+      writeFileSync(join(repoDir, 'a.txt'), 'v1\n');
+      run(['add', 'a.txt']);
+      run(['commit', '-m', 'init prod']);
+
+      run(['checkout', '-b', 'staging']);
+      writeFileSync(join(repoDir, 'b.txt'), 'staging\n');
+      run(['add', 'b.txt']);
+      run(['commit', '-m', 'feat: staging commit']);
+
+      run(['checkout', '-b', 'feat/custom-9']);
+      writeFileSync(join(repoDir, 'c.txt'), 'feature\n');
+      run(['add', 'c.txt']);
+      run(['commit', '-m', 'feat: custom work']);
+
+      const branchList = await git.listBranches(repoDir);
+      assert.ok(branchList.local.includes('prod'));
+      assert.ok(branchList.local.includes('staging'));
+      assert.ok(branchList.local.includes('feat/custom-9'));
+
+      const presetChanges = await git.getBranchChanges(repoDir, {
+        branchRules: { devBranch: 'staging', mainBranch: 'prod' },
+      });
+      assert.equal(presetChanges.baseRef, 'staging');
+      assert.equal(presetChanges.baseRefSource, 'preset');
+      assert.equal(presetChanges.presetFallback, false);
+      assert.deepEqual(
+        presetChanges.files.map((f) => f.path),
+        ['c.txt'],
+      );
+
+      // Missing custom branches safely fall back to auto detection
+      run(['checkout', '-b', 'main', 'prod']);
+      run(['checkout', 'feat/custom-9']);
+      const fallbackChanges = await git.getBranchChanges(repoDir, {
+        branchRules: { devBranch: 'nonexistent-dev', mainBranch: 'nonexistent-main' },
+      });
+      assert.equal(fallbackChanges.baseRef, 'main');
+      assert.equal(fallbackChanges.baseRefSource, 'auto');
+      assert.equal(fallbackChanges.presetFallback, true);
+
+      // On custom devBranch (`staging`), base ref resolves to custom mainBranch (`prod`)
+      run(['checkout', 'staging']);
+      const devToMain = await git.getBranchChanges(repoDir, {
+        branchRules: { devBranch: 'staging', mainBranch: 'prod' },
+      });
+      assert.equal(devToMain.baseRef, 'prod');
+      assert.equal(devToMain.baseRefSource, 'preset');
+      assert.equal(devToMain.presetFallback, false);
+      assert.deepEqual(
+        devToMain.files.map((f) => f.path),
+        ['b.txt'],
+      );
+    } finally {
+      rmSync(repoDir, { recursive: true, force: true });
+    }
+  });
 });

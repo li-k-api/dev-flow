@@ -1,5 +1,9 @@
 import { listIssueDriveLinks } from '../../../../src/issue-drive-links.mjs';
 import { extractIssueNumberFromBranch } from '../../../../src/issue-links.mjs';
+import {
+  getBranchRulesCacheKey,
+  resolveEffectiveBranchRules,
+} from '../../../../src/workspace-presets.mjs';
 import { readBodyJson, sendJson } from '../http.mjs';
 
 const ISSUES_FRESH_TTL_MS = 30_000;
@@ -65,7 +69,8 @@ export function registerIssuesRoutes(router, ctx) {
       return;
     }
     const force = url.searchParams.get('force') === '1';
-    const cacheKey = `${gitInfo.repoPath}::${gitInfo.headSha || ''}`;
+    const branchRules = resolveEffectiveBranchRules(gitInfo.repoPath, { dataDir });
+    const cacheKey = `${gitInfo.repoPath}::${gitInfo.headSha || ''}::${getBranchRulesCacheKey(branchRules)}`;
     const driveLinks = loadDriveLinksMap(gitInfo.remoteSlug);
     if (!force && issueGitLinksCache.has(cacheKey)) {
       sendJson(res, 200, { ...issueGitLinksCache.get(cacheKey), driveLinks, cached: true });
@@ -73,12 +78,13 @@ export function registerIssuesRoutes(router, ctx) {
     }
     const index =
       typeof git.getIssueGitIndex === 'function'
-        ? await git.getIssueGitIndex(gitInfo.repoPath)
+        ? await git.getIssueGitIndex(gitInfo.repoPath, { branchRules })
         : { tags: [], unreleasedCommitCount: 0, issues: {}, commitsBySha: {} };
     const payload = {
       available: true,
       branch: gitInfo.branch ?? null,
-      branchIssueNumber: extractIssueNumberFromBranch(gitInfo.branch),
+      branchIssueNumber: extractIssueNumberFromBranch(gitInfo.branch, { branchRules }),
+      branchRules,
       ...index,
     };
     if (issueGitLinksCache.size >= 10) {

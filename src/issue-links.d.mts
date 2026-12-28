@@ -58,7 +58,15 @@ export interface GroupedReleaseIssues {
 
 export type { IssueBranchLink, IssueDriveLinkInfo, IssueTimelineEvent };
 
-export function extractIssueNumberFromBranch(branchName: string | null | undefined): number | null;
+export interface IssueBranchRules {
+  devBranch?: string | null;
+  mainBranch?: string | null;
+}
+
+export function extractIssueNumberFromBranch(
+  branchName: string | null | undefined,
+  options?: { branchRules?: IssueBranchRules | null },
+): number | null;
 
 export function extractIssueNumbersFromText(text: string | null | undefined): number[];
 
@@ -69,6 +77,7 @@ export function buildIssueGitIndex(input?: {
   tags?: RawTagInfo[];
   branches?: RawBranchInfo[];
   headSha?: string | null;
+  branchRules?: IssueBranchRules | null;
 }): IssueGitIndex;
 
 export function buildIssueTimeline(input?: {

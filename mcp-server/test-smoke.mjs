@@ -140,13 +140,54 @@ try {
   assert.ok(repoOpen.structuredContent.syncRevision);
   assert.equal(typeof repoOpen.structuredContent.syncRevision.gitRev, 'number');
   assert.equal(typeof repoOpen.structuredContent.syncRevision.issuesRev, 'number');
+  assert.ok(repoOpen.structuredContent.workspacePreset);
+  assert.equal(repoOpen.structuredContent.workspacePreset.exists, false);
+
+  // Test workspace presets round-trip via devflow_rpc
+  const savePresetRes = await rpc('tools/call', {
+    name: 'devflow_rpc',
+    arguments: {
+      method: 'PUT',
+      path: '/api/workspace/presets',
+      body: {
+        repoPath: process.cwd(),
+        defaultTab: 'issues',
+        changeScope: 'pr',
+        hideTests: true,
+        aiDeliveryMode: 'attach',
+        devBranch: 'dev',
+        mainBranch: 'main',
+      },
+    },
+  });
+  assert.equal(savePresetRes.structuredContent.ok, true);
+  assert.equal(savePresetRes.structuredContent.data.isCustomized, true);
+  assert.equal(savePresetRes.structuredContent.data.preset.defaultTab, 'issues');
+
+  const reopenWithPreset = await rpc('tools/call', {
+    name: 'open_dev_flow',
+    arguments: { repoPath: process.cwd() },
+  });
+  assert.equal(reopenWithPreset.structuredContent.workspacePreset?.isCustomized, true);
+  assert.equal(reopenWithPreset.structuredContent.workspacePreset?.preset?.defaultTab, 'issues');
+
+  const resetPresetRes = await rpc('tools/call', {
+    name: 'devflow_rpc',
+    arguments: {
+      method: 'DELETE',
+      path: '/api/workspace/presets',
+      body: { repoPath: process.cwd() },
+    },
+  });
+  assert.equal(resetPresetRes.structuredContent.ok, true);
+  assert.equal(resetPresetRes.structuredContent.data.isCustomized, false);
 
   // Test unified /api/sync via devflow_rpc
   const syncRes = await rpc('tools/call', {
     name: 'devflow_rpc',
     arguments: {
       method: 'GET',
-      path: `/api/sync?repoPath=${encodeURIComponent(process.cwd())}&sinceGitRev=${repoOpen.structuredContent.syncRevision.gitRev}&sinceIssuesRev=${repoOpen.structuredContent.syncRevision.issuesRev}`,
+      path: `/api/sync?repoPath=${encodeURIComponent(process.cwd())}&sinceGitRev=${reopenWithPreset.structuredContent.syncRevision.gitRev}&sinceIssuesRev=${reopenWithPreset.structuredContent.syncRevision.issuesRev}`,
     },
   });
   assert.equal(syncRes.structuredContent.ok, true);

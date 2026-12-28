@@ -35,6 +35,7 @@ import { useScrollMemory } from '@/lib/use-scroll-memory';
 import type {
   BranchChangesResponse,
   ChangedFileSummary,
+  ChangeScope,
   DiffBundleResponse,
   FileCreateResponse,
   FileOpenRequest,
@@ -77,6 +78,13 @@ interface FileExplorerTabProps {
   gitBranch?: string | null;
   canJumpToIssue?: boolean;
   openFileRequest?: FileOpenRequest | null;
+  changeScope: ChangeScope;
+  hideTests: boolean;
+  aiDeliveryMode: PromptDeliveryMode;
+  branchPresetRev?: number;
+  onChangeScope: (next: ChangeScope) => void;
+  onToggleHideTests: () => void;
+  onChangeAiDeliveryMode: (next: PromptDeliveryMode) => void;
   onFileOpened?: (path: string) => void;
   onJumpToIssue?: (issueNumber: number, targetSubRepoPath?: string | null) => void;
   onJumpToCommit?: (sha: string, targetSubRepoPath?: string | null) => void;
@@ -105,13 +113,6 @@ interface CompareState {
   seq: number;
 }
 
-/** Which changes "변경된 파일" lists: uncommitted work, or everything the branch's PR changes. */
-type ChangeScope = 'working' | 'pr';
-
-const CHANGE_SCOPE_KEY = 'devflow.files.changeScope';
-const HIDE_TESTS_KEY = 'devflow.files.hideTests';
-const AI_DELIVERY_KEY = 'devflow.files.aiDelivery';
-
 const DELIVERY_MODE_OPTIONS: Array<{
   value: PromptDeliveryMode;
   shortLabel: string;
@@ -121,28 +122,6 @@ const DELIVERY_MODE_OPTIONS: Array<{
   { value: 'attach', shortLabel: '알약 첨부', label: '컨텍스트 알약으로 첨부' },
   { value: 'new-chat', shortLabel: '새 대화', label: '새 대화로 요청' },
 ];
-
-function readStoredDeliveryMode(): PromptDeliveryMode {
-  const raw = readStoredPref(AI_DELIVERY_KEY);
-  if (raw === 'attach' || raw === 'new-chat' || raw === 'chat') return raw;
-  return 'chat';
-}
-
-function readStoredPref(key: string): string | null {
-  try {
-    return window.localStorage.getItem(key);
-  } catch {
-    return null;
-  }
-}
-
-function writeStoredPref(key: string, value: string) {
-  try {
-    window.localStorage.setItem(key, value);
-  } catch {
-    // Storage can be unavailable in sandboxed frames; the choice then lasts for this view only.
-  }
-}
 
 /** File tab: changed files, the workspace tree and search; opening a file shows FileDetailView. */
 export function FileExplorerTab({
@@ -155,6 +134,13 @@ export function FileExplorerTab({
   gitBranch = null,
   canJumpToIssue = false,
   openFileRequest = null,
+  changeScope,
+  hideTests,
+  aiDeliveryMode,
+  branchPresetRev = 0,
+  onChangeScope,
+  onToggleHideTests,
+  onChangeAiDeliveryMode,
   onFileOpened,
   onJumpToIssue,
   onJumpToCommit,
@@ -174,16 +160,11 @@ export function FileExplorerTab({
   const [searchTruncated, setSearchTruncated] = useState(false);
   const [openFileState, setOpenFileState] = useState<OpenFileState | CompareState | null>(null);
   const [contextMenu, setContextMenu] = useState<ContextMenuState | null>(null);
-  const [changeScope, setChangeScope] = useState<ChangeScope>(() =>
-    readStoredPref(CHANGE_SCOPE_KEY) === 'pr' ? 'pr' : 'working',
-  );
-  const [hideTests, setHideTests] = useState(() => readStoredPref(HIDE_TESTS_KEY) === '1');
   const [branchChanges, setBranchChanges] = useState<BranchChangesResponse | null>(null);
   const [branchLoading, setBranchLoading] = useState(false);
   const [branchError, setBranchError] = useState<string | null>(null);
   const [newEntry, setNewEntry] = useState<NewEntryRequest | null>(null);
   const [aiActionLoading, setAiActionLoading] = useState<'commit-draft' | 'review' | null>(null);
-  const [aiDeliveryMode, setAiDeliveryMode] = useState<PromptDeliveryMode>(readStoredDeliveryMode);
   const [aiDiffScope, setAiDiffScope] = useState<'staged' | 'working'>('staged');
   const [deliveryMenuOpen, setDeliveryMenuOpen] = useState(false);
 
@@ -240,7 +221,7 @@ export function FileExplorerTab({
   }, []);
 
   // Branch changes are fetched while "PR 전체" is shown, and again whenever the tree reloads
-  // (the tree reloads on git and file changes, so the list stays current).
+  // or workspace branch rules change.
   useEffect(() => {
     if (!repoPath || changeScope !== 'pr') {
       branchReqIdRef.current += 1;
@@ -265,7 +246,7 @@ export function FileExplorerTab({
         if (reqId === branchReqIdRef.current) setBranchLoading(false);
       }
     })();
-  }, [repoPath, changeScope, treeData]);
+  }, [repoPath, changeScope, treeData, branchPresetRev]);
 
   const branchFiles = branchChanges?.files;
   const branchDiffBases = useMemo(() => {
@@ -308,19 +289,18 @@ export function FileExplorerTab({
     setOpenFileState({ kind: 'compare', left, right, seq: openSeqRef.current });
   }, []);
 
-  const selectChangeScope = useCallback((next: ChangeScope) => {
-    setChangeScope(next);
-    setChangedRepoFilter(null);
-    setChangedSectionOpen(true);
-    writeStoredPref(CHANGE_SCOPE_KEY, next);
-  }, []);
+  const selectChangeScope = useCallback(
+    (next: ChangeScope) => {
+      onChangeScope(next);
+      setChangedRepoFilter(null);
+      setChangedSectionOpen(true);
+    },
+    [onChangeScope],
+  );
 
   const toggleHideTests = useCallback(() => {
-    setHideTests((prev) => {
-      writeStoredPref(HIDE_TESTS_KEY, prev ? '0' : '1');
-      return !prev;
-    });
-  }, []);
+    onToggleHideTests();
+  }, [onToggleHideTests]);
 
   const trimmedSearch = searchQuery.trim();
   const isServerSearchActive = trimmedSearch.length > 0;
@@ -389,7 +369,10 @@ export function FileExplorerTab({
     if (usable.length === 0) return null;
     const refs = Array.from(new Set(usable.map((b) => b.baseRef)));
     const commits = usable.reduce((sum, b) => sum + (b.commitCount || 0), 0);
-    return `${refs.length === 1 ? refs[0] : '각 레포 기본 브랜치'} 기준 · 커밋 ${commits}개 + 작업 중`;
+    const hasPreset = usable.some((b) => b.baseRefSource === 'preset');
+    const hasFallback = usable.some((b) => b.presetFallback);
+    const hint = hasFallback ? ' (지정 브랜치 없음 → 자동 탐지)' : hasPreset ? ' (프리셋)' : '';
+    return `${refs.length === 1 ? refs[0] : '각 레포 기본 브랜치'} 기준${hint} · 커밋 ${commits}개 + 작업 중`;
   })();
   const prBaseMissing =
     Boolean(branchChanges) && prBases.length > 0 && prBases.every((b) => b.error);
@@ -436,11 +419,13 @@ export function FileExplorerTab({
     stagedVisibleCount > 0 &&
     visibleChangedFiles.some((f) => f.unstaged || f.status === '?');
 
-  const selectAiDeliveryMode = useCallback((next: PromptDeliveryMode) => {
-    setAiDeliveryMode(next);
-    setDeliveryMenuOpen(false);
-    writeStoredPref(AI_DELIVERY_KEY, next);
-  }, []);
+  const selectAiDeliveryMode = useCallback(
+    (next: PromptDeliveryMode) => {
+      onChangeAiDeliveryMode(next);
+      setDeliveryMenuOpen(false);
+    },
+    [onChangeAiDeliveryMode],
+  );
 
   const runChangedFilesAiAction = useCallback(
     async (kind: 'commit-draft' | 'review') => {
@@ -707,6 +692,7 @@ export function FileExplorerTab({
       diffBase={openFileState.diffBase}
       isActive={isActive}
       mcpMode={mcpMode}
+      defaultDeliveryMode={aiDeliveryMode}
       canJumpToIssue={canJumpToIssue}
       onJumpToIssue={onJumpToIssue}
       onJumpToCommit={onJumpToCommit}

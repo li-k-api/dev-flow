@@ -283,7 +283,15 @@ async function main() {
       const workspaces = wsListRes.ok ? (wsListRes.data.workspaces ?? []) : [];
       const activeRepoPath = stateData?.git?.repoPath || wsListRes.data?.activeRepoPath || null;
 
+      let workspacePreset = null;
       if (activeRepoPath) {
+        const presetRes = await callLoopbackJson(
+          'GET',
+          `/api/workspace/presets?repoPath=${encodeURIComponent(activeRepoPath)}`,
+        );
+        if (presetRes.ok) {
+          workspacePreset = presetRes.data;
+        }
         internalServer.syncState.recordGitInfo(activeRepoPath, stateData?.git ?? null);
         internalServer.syncState.touchWatchLease(activeRepoPath, stateData?.git ?? null);
       }
@@ -304,6 +312,7 @@ async function main() {
           repoPath: activeRepoPath,
           git: stateData?.git ?? null,
           workspaces,
+          workspacePreset,
           initialTab: args?.tab ?? null,
           conversationId: explicitConvId || activeSession?.conversationId || null,
           // Set only when we know which conversation owns this panel; the panel then
@@ -424,13 +433,21 @@ async function main() {
     },
     async ({ repoPath, memoId, includeMemoContent }) => {
       const qs = repoPath ? `?repoPath=${encodeURIComponent(repoPath)}` : '';
-      const [stateRes, memosRes, wsRes] = await Promise.all([
+      const [stateRes, memosRes, wsRes, presetRes] = await Promise.all([
         callLoopbackJson('GET', `/api/state${qs}`),
         callLoopbackJson('GET', '/api/memos'),
         callLoopbackJson('GET', '/api/workspaces'),
+        callLoopbackJson('GET', `/api/workspace/presets${qs}`),
       ]);
       const git = stateRes.data?.git ?? null;
-      const branchIssueNumber = extractIssueNumberFromBranch(git?.branch);
+      const workspacePreset = presetRes.ok ? presetRes.data : null;
+      const branchRules = workspacePreset?.preset
+        ? {
+            devBranch: workspacePreset.preset.devBranch ?? null,
+            mainBranch: workspacePreset.preset.mainBranch ?? null,
+          }
+        : null;
+      const branchIssueNumber = extractIssueNumberFromBranch(git?.branch, { branchRules });
       const rawNotes = Array.isArray(memosRes.data?.notes) ? memosRes.data.notes : [];
       const activeMemoId =
         typeof memosRes.data?.activeId === 'string' && memosRes.data.activeId
@@ -456,6 +473,7 @@ async function main() {
       const payload = {
         git,
         branchIssueNumber,
+        workspacePreset,
         workspaces: wsRes.data?.workspaces ?? [],
         activeMemoId,
         memos: notes,

@@ -13,6 +13,12 @@ import {
   removeWorkspaceFromSessions,
   resolveActiveSession,
 } from '../../../../src/session-tracker.mjs';
+import {
+  DEFAULT_WORKSPACE_PRESET,
+  getWorkspacePreset,
+  resetWorkspacePreset,
+  saveWorkspacePreset,
+} from '../../../../src/workspace-presets.mjs';
 import { readBodyJson, sendJson } from '../http.mjs';
 
 const SESSION_SYNC_CACHE_TTL_MS = 2_000;
@@ -37,8 +43,15 @@ function parseOptionalRev(raw) {
 }
 
 export function registerWorkspaceRoutes(router, ctx) {
-  const { dataDir, appDataDir, now, resolveRepoContext, invalidateGitContextCache, syncState } =
-    ctx;
+  const {
+    dataDir,
+    appDataDir,
+    now,
+    resolveRepoContext,
+    invalidateGitContextCache,
+    syncState,
+    issueGitLinksCache,
+  } = ctx;
   const sessionSyncCache = new Map();
 
   function getCachedActiveSession({ conversationId, repoPath, mode }) {
@@ -351,12 +364,89 @@ export function registerWorkspaceRoutes(router, ctx) {
       repoPath: gitInfo.repoPath ?? null,
       remoteSlug: gitInfo.remoteSlug ?? null,
     });
+    const workspacePreset = gitInfo.repoPath
+      ? getWorkspacePreset(gitInfo.repoPath, { dataDir })
+      : null;
     sendJson(res, 200, {
       git: gitInfo,
+      workspacePreset,
       syncRevision: {
         gitRev: snap?.gitRev ?? 0,
         issuesRev: snap?.issuesRev ?? 0,
       },
+    });
+    return;
+  });
+
+  // Workspace view preset & branch rule configuration endpoints
+  router.add('GET', '/api/workspace/presets', async ({ res, url }) => {
+    const rawRepo = url.searchParams.get('repoPath')?.trim() || '';
+    const targetRepo = rawRepo || getActiveRepoContext({ dataDir })?.repoPath || '';
+    if (!targetRepo) {
+      sendJson(res, 400, { error: 'repoPath is required' });
+      return;
+    }
+    const record = getWorkspacePreset(targetRepo, { dataDir });
+    sendJson(res, 200, {
+      ...record,
+      defaults: DEFAULT_WORKSPACE_PRESET,
+    });
+    return;
+  });
+
+  router.add('PUT', '/api/workspace/presets', async ({ req, res }) => {
+    const body = await readBodyJson(req);
+    const rawRepo =
+      typeof body?.repoPath === 'string' && body.repoPath.trim()
+        ? body.repoPath.trim()
+        : getActiveRepoContext({ dataDir })?.repoPath || '';
+    if (!rawRepo) {
+      sendJson(res, 400, { error: 'repoPath is required' });
+      return;
+    }
+    const patch = {};
+    for (const key of [
+      'defaultTab',
+      'changeScope',
+      'hideTests',
+      'aiDeliveryMode',
+      'devBranch',
+      'mainBranch',
+    ]) {
+      if (key in body) patch[key] = body[key];
+    }
+    const saved = saveWorkspacePreset(rawRepo, patch, { dataDir });
+    issueGitLinksCache?.clear();
+    sendJson(res, 200, {
+      ok: true,
+      ...saved,
+      defaults: DEFAULT_WORKSPACE_PRESET,
+    });
+    return;
+  });
+
+  router.add('DELETE', '/api/workspace/presets', async ({ req, res, url }) => {
+    let body = {};
+    try {
+      body = await readBodyJson(req);
+    } catch {
+      body = {};
+    }
+    const rawRepo =
+      (typeof body?.repoPath === 'string' && body.repoPath.trim()) ||
+      url.searchParams.get('repoPath')?.trim() ||
+      getActiveRepoContext({ dataDir })?.repoPath ||
+      '';
+    if (!rawRepo) {
+      sendJson(res, 400, { error: 'repoPath is required' });
+      return;
+    }
+    const reset = resetWorkspacePreset(rawRepo, { dataDir });
+    issueGitLinksCache?.clear();
+    sendJson(res, 200, {
+      ok: true,
+      ...reset,
+      defaults: DEFAULT_WORKSPACE_PRESET,
     });
     return;
   });

@@ -3680,4 +3680,131 @@ describe('sidecar HTTP + SSE server', () => {
       rmSync(capDataDir, { recursive: true, force: true });
     }
   });
+
+  it('persists, validates, resets workspace presets and lists branches via HTTP endpoints', async () => {
+    const pDataDir = mkdtempSync(join(tmpdir(), 'sidecar-preset-data-'));
+    const pRepoDir = realpathSync(mkdtempSync(join(tmpdir(), 'sidecar-preset-repo-')));
+    let gitLinksCalls = 0;
+    const pServer = createSidecarServer({
+      port: 0,
+      token,
+      dataDir: pDataDir,
+      watchGit: false,
+      git: {
+        resolveGitRepo: async () => ({
+          isGitRepo: true,
+          repoPath: pRepoDir,
+          branch: 'staging',
+          headSha: 'abc1234',
+          shortSha: 'abc1234',
+          isMerge: false,
+          dirtyCount: 0,
+          remoteSlug: 'owner/demo',
+        }),
+        listBranches: async () => ({
+          local: ['prod', 'staging'],
+          remote: ['origin/prod'],
+          all: ['prod', 'staging'],
+        }),
+        getIssueGitIndex: async (_rp, opts) => {
+          gitLinksCalls += 1;
+          return {
+            tags: [],
+            unreleasedCommitCount: 0,
+            issues: {},
+            commitsBySha: {},
+            echoedRules: opts?.branchRules ?? null,
+          };
+        },
+      },
+      github: {},
+    });
+    const { port: pPort } = await pServer.start();
+    const pBase = `http://127.0.0.1:${pPort}`;
+    const headers = { 'X-Sidecar-Token': token, 'Content-Type': 'application/json' };
+
+    try {
+      const initial = await (
+        await fetch(`${pBase}/api/workspace/presets?repoPath=${encodeURIComponent(pRepoDir)}`, {
+          headers,
+        })
+      ).json();
+      assert.equal(initial.exists, false);
+      assert.equal(initial.preset.defaultTab, 'files');
+
+      const badRef = await fetch(`${pBase}/api/workspace/presets`, {
+        method: 'PUT',
+        headers,
+        body: JSON.stringify({ repoPath: pRepoDir, devBranch: '-bad' }),
+      });
+      assert.equal(badRef.status, 400);
+
+      const firstLinks = await (
+        await fetch(`${pBase}/api/issues/git-links?repoPath=${encodeURIComponent(pRepoDir)}`, {
+          headers,
+        })
+      ).json();
+      assert.equal(firstLinks.cached, false);
+      assert.equal(gitLinksCalls, 1);
+
+      const cachedLinks = await (
+        await fetch(`${pBase}/api/issues/git-links?repoPath=${encodeURIComponent(pRepoDir)}`, {
+          headers,
+        })
+      ).json();
+      assert.equal(cachedLinks.cached, true);
+      assert.equal(gitLinksCalls, 1);
+
+      const saveRes = await fetch(`${pBase}/api/workspace/presets`, {
+        method: 'PUT',
+        headers,
+        body: JSON.stringify({
+          repoPath: pRepoDir,
+          defaultTab: 'issues',
+          changeScope: 'pr',
+          hideTests: true,
+          aiDeliveryMode: 'attach',
+          devBranch: 'staging',
+          mainBranch: 'prod',
+        }),
+      });
+      assert.equal(saveRes.status, 200);
+      const saved = await saveRes.json();
+      assert.equal(saved.isCustomized, true);
+      assert.equal(saved.preset.devBranch, 'staging');
+      assert.equal(saved.preset.mainBranch, 'prod');
+
+      // Saving preset invalidates issueGitLinksCache and reflects new branchRules
+      const afterLinks = await (
+        await fetch(`${pBase}/api/issues/git-links?repoPath=${encodeURIComponent(pRepoDir)}`, {
+          headers,
+        })
+      ).json();
+      assert.equal(afterLinks.cached, false);
+      assert.equal(gitLinksCalls, 2);
+      assert.deepEqual(afterLinks.branchRules, { devBranch: 'staging', mainBranch: 'prod' });
+
+      const branchesRes = await (
+        await fetch(`${pBase}/api/git/branches?repoPath=${encodeURIComponent(pRepoDir)}`, {
+          headers,
+        })
+      ).json();
+      assert.equal(branchesRes.available, true);
+      assert.deepEqual(branchesRes.branches, ['prod', 'staging']);
+
+      const delRes = await (
+        await fetch(`${pBase}/api/workspace/presets`, {
+          method: 'DELETE',
+          headers,
+          body: JSON.stringify({ repoPath: pRepoDir }),
+        })
+      ).json();
+      assert.equal(delRes.exists, false);
+      assert.equal(delRes.preset.defaultTab, 'files');
+    } finally {
+      await pServer.stop();
+      rmSync(pDataDir, { recursive: true, force: true });
+      rmSync(pRepoDir, { recursive: true, force: true });
+    }
+  });
 });

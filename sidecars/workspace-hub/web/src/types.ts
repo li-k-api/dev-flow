@@ -276,6 +276,8 @@ export interface ChangedFileSummary {
 export interface BranchChangesBase {
   subRepo: string | null;
   baseRef: string | null;
+  baseRefSource?: 'preset' | 'auto';
+  presetFallback?: boolean;
   mergeBase: string | null;
   branch: string | null;
   commitCount: number;
@@ -589,6 +591,35 @@ export interface WorkspaceSummary {
 export interface WorkspacesListResponse {
   activeRepoPath: string | null;
   workspaces: WorkspaceSummary[];
+}
+
+export type TabId = 'files' | 'issues' | 'git-graph' | 'memo';
+export type ChangeScope = 'working' | 'pr';
+export type WorkspaceDeliveryMode = 'chat' | 'attach' | 'new-chat';
+
+export interface WorkspacePreset {
+  defaultTab: TabId;
+  changeScope: ChangeScope;
+  hideTests: boolean;
+  aiDeliveryMode: WorkspaceDeliveryMode;
+  devBranch: string | null;
+  mainBranch: string | null;
+}
+
+export interface WorkspacePresetResponse {
+  repoPath: string;
+  exists: boolean;
+  isCustomized: boolean;
+  preset: WorkspacePreset;
+  defaults?: WorkspacePreset;
+  updatedAt: string | null;
+}
+
+export interface GitBranchesResponse {
+  available: boolean;
+  branches: string[];
+  local: string[];
+  remote: string[];
 }
 
 export interface DeleteWorkspaceResponse {

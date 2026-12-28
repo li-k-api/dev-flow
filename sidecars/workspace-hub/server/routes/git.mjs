@@ -1,6 +1,7 @@
 import { createHash } from 'node:crypto';
 import { readFileSync, statSync } from 'node:fs';
 import { findOwningSubRepo } from '../../../../src/git.mjs';
+import { resolveEffectiveBranchRules } from '../../../../src/workspace-presets.mjs';
 import { readBodyJson, sendJson } from '../http.mjs';
 import { isInsideGitDir, normalizeRelPath, resolveWorkspaceFile } from '../workspace-files.mjs';
 
@@ -21,6 +22,7 @@ function looksBinaryBuffer(buf) {
 
 export function registerGitRoutes(router, ctx) {
   const {
+    dataDir,
     git,
     resolveRepoContext,
     resolveWorkspaceRoot,
@@ -33,6 +35,48 @@ export function registerGitRoutes(router, ctx) {
     invalidateGitContextCache?.({ refsChanged: true });
     syncState?.bumpGit(repoPath, { refsChanged: true, workingTreeChanged: true });
   }
+
+  // Branch list for preset branch-rule autocomplete suggestions.
+  router.add('GET', '/api/git/branches', async ({ res, url }) => {
+    const { git: gitInfo } = await resolveRepoContext(url.searchParams.get('repoPath'), {
+      includeStatus: false,
+      includeMerge: false,
+    });
+    if (typeof git.listBranches !== 'function') {
+      sendJson(res, 200, { available: false, branches: [], local: [], remote: [] });
+      return;
+    }
+    const targetRepos =
+      gitInfo.isGitRepo && gitInfo.repoPath
+        ? [gitInfo.repoPath]
+        : gitInfo.isMultiRepo && Array.isArray(gitInfo.subRepos)
+          ? gitInfo.subRepos.map((sr) => sr.repoPath).filter(Boolean)
+          : [];
+    if (targetRepos.length === 0) {
+      sendJson(res, 200, { available: false, branches: [], local: [], remote: [] });
+      return;
+    }
+    const lists = await Promise.all(
+      targetRepos.map((rp) =>
+        git.listBranches(rp).catch(() => ({ local: [], remote: [], all: [] })),
+      ),
+    );
+    const localSet = new Set();
+    const remoteSet = new Set();
+    const allSet = new Set();
+    for (const list of lists) {
+      for (const b of list?.local || []) localSet.add(b);
+      for (const b of list?.remote || []) remoteSet.add(b);
+      for (const b of list?.all || []) allSet.add(b);
+    }
+    sendJson(res, 200, {
+      available: true,
+      branches: Array.from(allSet),
+      local: Array.from(localSet),
+      remote: Array.from(remoteSet),
+    });
+    return;
+  });
 
   // Git Graph API
   // Files the current branch changes since it left its base branch, committed or not.
@@ -56,7 +100,8 @@ export function registerGitRoutes(router, ctx) {
         : [];
     const results = await Promise.all(
       repos.map(async ({ repoPath, subRel }) => {
-        const result = await git.getBranchChanges(repoPath).catch(() => null);
+        const branchRules = resolveEffectiveBranchRules(repoPath, { dataDir });
+        const result = await git.getBranchChanges(repoPath, { branchRules }).catch(() => null);
         return { subRel, result };
       }),
     );
@@ -67,6 +112,10 @@ export function registerGitRoutes(router, ctx) {
       bases.push({
         subRepo: subRel || null,
         baseRef: result.baseRef,
+        ...(result.baseRefSource ? { baseRefSource: result.baseRefSource } : {}),
+        ...(typeof result.presetFallback === 'boolean'
+          ? { presetFallback: result.presetFallback }
+          : {}),
         mergeBase: result.mergeBase,
         branch: result.branch,
         commitCount: result.commitCount,
@@ -130,7 +179,10 @@ export function registerGitRoutes(router, ctx) {
     const graphOpts = { limit, scope };
     if (tag) graphOpts.tag = tag;
     if (prevTag) graphOpts.prevTag = prevTag;
-    if (fromTag) graphOpts.fromTag = fromTag;
+    if (fromTag) {
+      graphOpts.fromTag = fromTag;
+      graphOpts.branchRules = resolveEffectiveBranchRules(gitInfo.repoPath, { dataDir });
+    }
     if (branch) graphOpts.branch = branch;
     const graph =
       typeof git.getGitGraph === 'function'
@@ -254,10 +306,12 @@ export function registerGitRoutes(router, ctx) {
       return;
     }
 
+    const branchRules = resolveEffectiveBranchRules(targetRepoPath, { dataDir });
     const bundle = await git.getDiffBundle(targetRepoPath, {
       mode,
       excludeTests,
       maxTotalBytes,
+      branchRules,
     });
     sendJson(res, 200, bundle);
   });

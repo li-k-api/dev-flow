@@ -130,3 +130,7 @@ export function getActiveContextPath(dataDir = resolveDataDir()) {
 export function getIssueDriveLinksPath(dataDir = resolveDataDir()) {
   return join(dataDir, 'issue_drive_links.json');
 }
+
+export function getWorkspacePresetsPath(dataDir = resolveDataDir()) {
+  return join(dataDir, 'workspace_presets.json');
+}

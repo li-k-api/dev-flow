@@ -470,4 +470,76 @@ describe('issue-links helpers', () => {
     assert.equal(timeline12[0].kind, 'branch');
     assert.equal(timeline12[0].branch.name, 'feat/#12-fresh-branch');
   });
+
+  it('respects custom branchRules in extractIssueNumberFromBranch and buildIssueGitIndex with safe fallback', () => {
+    const branchRules = { devBranch: 'stage-2', mainBranch: 'prod-1' };
+    assert.equal(extractIssueNumberFromBranch('stage-2', { branchRules }), null);
+    assert.equal(extractIssueNumberFromBranch('prod-1', { branchRules }), null);
+    assert.equal(extractIssueNumberFromBranch('feat/42-keep', { branchRules }), 42);
+
+    const c1 = '1'.repeat(40);
+    const c2 = '2'.repeat(40);
+    const c3 = '3'.repeat(40);
+    const commits = [
+      {
+        sha: c3,
+        shortSha: '3333333',
+        parents: [c2],
+        refs: [{ type: 'branch', name: 'stage-2' }],
+        authorName: 'Alice',
+        authorEmail: 'a@example.com',
+        authoredAt: '2026-12-29T00:00:00Z',
+        subject: 'feat: unreleased on stage-2 (#22)',
+      },
+      {
+        sha: c2,
+        shortSha: '2222222',
+        parents: [c1],
+        refs: [
+          { type: 'branch', name: 'prod-1' },
+          { type: 'tag', name: 'v1.0.0' },
+        ],
+        authorName: 'Alice',
+        authorEmail: 'a@example.com',
+        authoredAt: '2026-12-28T00:00:00Z',
+        subject: 'feat: released (#11)',
+      },
+      {
+        sha: c1,
+        shortSha: '1111111',
+        parents: [],
+        refs: [],
+        authorName: 'Alice',
+        authorEmail: 'a@example.com',
+        authoredAt: '2026-12-27T00:00:00Z',
+        subject: 'root',
+      },
+    ];
+    const tags = [{ name: 'v1.0.0', sha: c2, date: '2026-12-28T00:00:00Z', message: '' }];
+
+    const customIndex = buildIssueGitIndex({ commits, tags, branchRules });
+    assert.equal(customIndex.unreleasedCommitCount, 1);
+    assert.equal(customIndex.issues['22'].hasUnreleasedCommits, true);
+    assert.equal(customIndex.issues['11'].releaseTag, 'v1.0.0');
+    assert.equal(customIndex.issues['2'], undefined);
+    assert.equal(customIndex.issues['1'], undefined);
+
+    // Fallback when custom branch names do not exist in commits
+    const fallbackIndex = buildIssueGitIndex({
+      commits: commits.map((c) =>
+        c.sha === c2
+          ? {
+              ...c,
+              refs: [
+                { type: 'branch', name: 'main' },
+                { type: 'tag', name: 'v1.0.0' },
+              ],
+            }
+          : c,
+      ),
+      tags,
+      branchRules: { devBranch: 'missing-dev', mainBranch: 'missing-main' },
+    });
+    assert.equal(fallbackIndex.issues['11'].releaseTag, 'v1.0.0');
+  });
 });

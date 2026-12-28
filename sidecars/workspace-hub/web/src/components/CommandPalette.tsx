@@ -7,8 +7,9 @@ import {
   Loader2,
   Search,
   StickyNote,
+  Zap,
 } from 'lucide-react';
-import { useCallback, useEffect, useId, useMemo, useRef, useState } from 'react';
+import { type ReactNode, useCallback, useEffect, useId, useMemo, useRef, useState } from 'react';
 import { Dialog, DialogContent, DialogTitle } from '@/components/ui/dialog';
 import { apiFetch } from '@/lib/sidecar';
 import type {
@@ -24,7 +25,17 @@ import type {
   MemosState,
 } from '@/types';
 
-type PaletteCategory = 'all' | 'files' | 'content' | 'issues' | 'memos' | 'commits';
+type PaletteCategory = 'all' | 'files' | 'content' | 'issues' | 'memos' | 'commits' | 'actions';
+
+export interface PaletteQuickAction {
+  id: string;
+  title: string;
+  subtitle: string;
+  keywords?: string[];
+  badge?: string;
+  icon?: ReactNode;
+  onSelect: () => void;
+}
 
 const CATEGORY_OPTIONS: Array<{ id: PaletteCategory; label: string }> = [
   { id: 'all', label: '전체' },
@@ -33,9 +44,19 @@ const CATEGORY_OPTIONS: Array<{ id: PaletteCategory; label: string }> = [
   { id: 'issues', label: '이슈' },
   { id: 'memos', label: '메모' },
   { id: 'commits', label: '커밋' },
+  { id: 'actions', label: '실행' },
 ];
 
 type PaletteItem =
+  | {
+      id: string;
+      category: 'actions';
+      title: string;
+      subtitle: string;
+      badge?: string;
+      icon?: ReactNode;
+      onSelect: () => void;
+    }
   | {
       id: string;
       category: 'files';
@@ -94,6 +115,7 @@ interface CommandPaletteProps {
   issuesLoaded: boolean;
   onEnsureIssuesLoaded: () => void;
   commits: GitGraphCommit[];
+  quickActions?: PaletteQuickAction[];
   onSelectFile: (path: string, line?: number) => void;
   onSelectIssue: (issueNumber: number) => void;
   onSelectMemo: (memoId: string) => void;
@@ -106,6 +128,7 @@ const SECTION_LABELS: Record<Exclude<PaletteCategory, 'all'>, string> = {
   issues: '이슈',
   memos: '메모',
   commits: '최근 커밋',
+  actions: '빠른 실행',
 };
 
 function getBaseName(filePath: string): string {
@@ -138,6 +161,7 @@ export function CommandPalette({
   issuesLoaded,
   onEnsureIssuesLoaded,
   commits,
+  quickActions = [],
   onSelectFile,
   onSelectIssue,
   onSelectMemo,
@@ -475,6 +499,30 @@ export function CommandPalette({
       }
     }
 
+    // Quick actions
+    if ((category === 'all' || category === 'actions') && quickActions.length > 0) {
+      const matched = quickActions.filter((action) => {
+        if (!queryLower) return true;
+        if (action.title.toLowerCase().includes(queryLower)) return true;
+        if (action.subtitle.toLowerCase().includes(queryLower)) return true;
+        return (action.keywords || []).some((kw) => kw.toLowerCase().includes(queryLower));
+      });
+      if (matched.length > 0) {
+        out.push({
+          category: 'actions',
+          items: matched.slice(0, category === 'actions' ? 20 : 4).map((action) => ({
+            id: `action:${action.id}`,
+            category: 'actions',
+            title: action.title,
+            subtitle: action.subtitle,
+            badge: action.badge,
+            icon: action.icon,
+            onSelect: action.onSelect,
+          })),
+        });
+      }
+    }
+
     return out;
   }, [
     category,
@@ -489,6 +537,7 @@ export function CommandPalette({
     memos,
     isGitRepo,
     effectiveCommits,
+    quickActions,
   ]);
 
   const flatItems = useMemo(() => sections.flatMap((s) => s.items), [sections]);
@@ -519,6 +568,8 @@ export function CommandPalette({
         onSelectMemo(item.memoId);
       } else if (item.category === 'commits') {
         onSelectCommit(item.sha);
+      } else if (item.category === 'actions') {
+        item.onSelect();
       }
     },
     [onOpenChange, onSelectFile, onSelectIssue, onSelectMemo, onSelectCommit],
@@ -677,6 +728,8 @@ export function CommandPalette({
                           />
                         ) : item.category === 'memos' ? (
                           <StickyNote className="h-3.5 w-3.5 text-[var(--ui-warn)]" />
+                        ) : item.category === 'actions' ? (
+                          (item.icon ?? <Zap className="h-3.5 w-3.5 text-[var(--ui-primary)]" />)
                         ) : (
                           <GitCommitHorizontal className="h-3.5 w-3.5 text-[var(--ui-primary)]" />
                         )}
@@ -693,6 +746,10 @@ export function CommandPalette({
                           ) : null}
                           {item.category === 'files' && item.badge ? (
                             <span className="font-mono-code shrink-0 rounded bg-[var(--ui-subtle)] px-1 py-[1px] text-[10px] text-[var(--ui-changed)]">
+                              {item.badge}
+                            </span>
+                          ) : item.category === 'actions' && item.badge ? (
+                            <span className="shrink-0 rounded bg-[var(--ui-accent-soft)] px-1.5 py-[1px] text-[10px] font-medium text-[var(--ui-primary)]">
                               {item.badge}
                             </span>
                           ) : null}

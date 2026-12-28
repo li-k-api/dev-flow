@@ -1,6 +1,6 @@
-import { GitBranch } from 'lucide-react';
-import { lazy, Suspense, useCallback, useEffect, useRef, useState } from 'react';
-import { CommandPalette } from '@/components/CommandPalette';
+import { GitBranch, SlidersHorizontal } from 'lucide-react';
+import { lazy, Suspense, useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import { CommandPalette, type PaletteQuickAction } from '@/components/CommandPalette';
 import { FileExplorerTab } from '@/components/FileExplorerTab';
 import { GitGraphTab } from '@/components/GitGraphTab';
 import { HeaderBar } from '@/components/HeaderBar';
@@ -8,10 +8,12 @@ import { IssuesTab } from '@/components/IssuesTab';
 import { CloseIssueModal, IssueModal } from '@/components/Modals';
 import { StashDialog } from '@/components/StashDialog';
 import { Tabs, TabsContent, TabsList, TabsTrigger } from '@/components/ui/tabs';
+import { WorkspacePresetDialog } from '@/components/WorkspacePresetDialog';
 import { useFileTree } from '@/hooks/useFileTree';
 import { GIT_GRAPH_PAGE_SIZE, useGitGraph } from '@/hooks/useGitGraph';
 import { useIssues } from '@/hooks/useIssues';
 import { useRepoTarget } from '@/hooks/useRepoTarget';
+import type { PromptDeliveryMode } from '@/lib/notify';
 import {
   apiFetch,
   getUrlRepoPath,
@@ -23,6 +25,7 @@ import {
 } from '@/lib/sidecar';
 import type {
   ActiveSessionMeta,
+  ChangeScope,
   DeleteWorkspaceResponse,
   FileOpenRequest,
   GitGraphCommit,
@@ -30,6 +33,8 @@ import type {
   GitInfo,
   GitStashListResponse,
   SyncResponse,
+  TabId,
+  WorkspacePresetResponse,
   WorkspaceSummary,
   WorkspacesListResponse,
 } from '@/types';
@@ -39,7 +44,39 @@ import { computeSyncPollDelayMs, SYNC_BASE_INTERVAL_MS } from '../../../../src/s
 // The memo editor pulls in CodeMirror; load it only once the memo tab is first opened.
 const MemoTab = lazy(() => import('@/components/MemoTab').then((m) => ({ default: m.MemoTab })));
 
-type TabId = 'files' | 'issues' | 'git-graph' | 'memo';
+const CHANGE_SCOPE_KEY = 'devflow.files.changeScope';
+const HIDE_TESTS_KEY = 'devflow.files.hideTests';
+const AI_DELIVERY_KEY = 'devflow.files.aiDelivery';
+
+function readStoredPref(key: string): string | null {
+  try {
+    return window.localStorage.getItem(key);
+  } catch {
+    return null;
+  }
+}
+
+function writeStoredPref(key: string, value: string) {
+  try {
+    window.localStorage.setItem(key, value);
+  } catch {
+    // Storage can be unavailable in sandboxed frames.
+  }
+}
+
+function readFallbackChangeScope(): ChangeScope {
+  return readStoredPref(CHANGE_SCOPE_KEY) === 'pr' ? 'pr' : 'working';
+}
+
+function readFallbackHideTests(): boolean {
+  return readStoredPref(HIDE_TESTS_KEY) === '1';
+}
+
+function readFallbackAiDeliveryMode(): PromptDeliveryMode {
+  const raw = readStoredPref(AI_DELIVERY_KEY);
+  if (raw === 'attach' || raw === 'new-chat' || raw === 'chat') return raw;
+  return 'chat';
+}
 
 /** What may have changed in the repo, and so which tabs' data to refresh. */
 interface RepoChange {
@@ -78,12 +115,23 @@ export function App() {
   }>({ open: false, issueNumber: null });
   const [stashDialogOpen, setStashDialogOpen] = useState(false);
   const [stashCount, setStashCount] = useState(0);
+  const [presetDialogOpen, setPresetDialogOpen] = useState(false);
+  const [workspacePreset, setWorkspacePreset] = useState<WorkspacePresetResponse | null>(null);
+  const [branchPresetRev, setBranchPresetRev] = useState(0);
+  const [changeScope, setChangeScopeState] = useState<ChangeScope>(readFallbackChangeScope);
+  const [hideTests, setHideTestsState] = useState<boolean>(readFallbackHideTests);
+  const [aiDeliveryMode, setAiDeliveryModeState] = useState<PromptDeliveryMode>(
+    readFallbackAiDeliveryMode,
+  );
   const [paletteOpen, setPaletteOpen] = useState(false);
   const [recentFiles, setRecentFiles] = useState<string[]>([]);
   const [fileOpenRequest, setFileOpenRequest] = useState<FileOpenRequest | null>(null);
   const [memoOpenRequest, setMemoOpenRequest] = useState<{ id: string; seq: number } | null>(null);
   const openFileReqSeqRef = useRef(0);
   const memoOpenReqSeqRef = useRef(0);
+  const workspacePresetRef = useRef<WorkspacePresetResponse | null>(null);
+  workspacePresetRef.current = workspacePreset;
+  const pendingInitialTabRef = useRef<TabId | null>(null);
 
   const toastTimerRef = useRef<number | null>(null);
   const panelConversationIdRef = useRef(panelConversationId);
@@ -204,10 +252,55 @@ export function App() {
   const populateWorkspace = useCallback(
     async (
       gitInfo: GitInfo,
-      { skipWorkspacesRefresh = false }: { skipWorkspacesRefresh?: boolean } = {},
+      {
+        skipWorkspacesRefresh = false,
+        workspacePreset: suppliedPreset = undefined,
+        initialTabOverride = null,
+      }: {
+        skipWorkspacesRefresh?: boolean;
+        workspacePreset?: WorkspacePresetResponse | null;
+        initialTabOverride?: TabId | null;
+      } = {},
     ) => {
       const resolvedPath = gitInfo?.repoPath || null;
       const repoChanged = resolvedPath !== repoPathRef.current;
+
+      let loadedPreset: WorkspacePresetResponse | null =
+        suppliedPreset !== undefined ? suppliedPreset : null;
+      if (suppliedPreset === undefined && resolvedPath) {
+        try {
+          loadedPreset = await apiFetch<WorkspacePresetResponse>(
+            `/api/workspace/presets?repoPath=${encodeURIComponent(resolvedPath)}`,
+          );
+        } catch {
+          loadedPreset = null;
+        }
+      }
+      if (repoChanged || suppliedPreset !== undefined || loadedPreset !== null) {
+        setWorkspacePreset(loadedPreset);
+        workspacePresetRef.current = loadedPreset;
+      }
+
+      const explicitTab = initialTabOverride ?? pendingInitialTabRef.current;
+      pendingInitialTabRef.current = null;
+      if (explicitTab) {
+        setActiveTab(explicitTab);
+      } else if (repoChanged && loadedPreset?.exists) {
+        setActiveTab(loadedPreset.preset.defaultTab);
+      }
+
+      if (repoChanged || suppliedPreset !== undefined) {
+        if (loadedPreset?.exists) {
+          setChangeScopeState(loadedPreset.preset.changeScope);
+          setHideTestsState(loadedPreset.preset.hideTests);
+          setAiDeliveryModeState(loadedPreset.preset.aiDeliveryMode);
+        } else {
+          setChangeScopeState(readFallbackChangeScope());
+          setHideTestsState(readFallbackHideTests());
+          setAiDeliveryModeState(readFallbackAiDeliveryMode());
+        }
+      }
+
       issues.closeDetail();
       target.openWorkspace(resolvedPath, gitInfo);
       const gitTarget = activeGitTargetPathRef.current;
@@ -269,19 +362,35 @@ export function App() {
       refreshStashCount,
       refreshWorkspaces,
       repoPathRef,
+      setActiveTab,
       target.openWorkspace,
     ],
   );
 
   const hydrateWorkspace = useCallback(
-    async (gitInfo: GitInfo, { skipWorkspacesRefresh = true } = {}) => {
+    async (
+      gitInfo: GitInfo,
+      {
+        skipWorkspacesRefresh = true,
+        workspacePreset: suppliedPreset = undefined,
+        initialTabOverride = null,
+      }: {
+        skipWorkspacesRefresh?: boolean;
+        workspacePreset?: WorkspacePresetResponse | null;
+        initialTabOverride?: TabId | null;
+      } = {},
+    ) => {
       const resolvedPath = gitInfo?.repoPath || null;
       if (!resolvedPath) return;
       const reqSeq = ++workspaceReqSeqRef.current;
       pendingWorkspaceRef.current = resolvedPath;
       setLoading(true);
       try {
-        await populateWorkspace(gitInfo, { skipWorkspacesRefresh });
+        await populateWorkspace(gitInfo, {
+          skipWorkspacesRefresh,
+          workspacePreset: suppliedPreset,
+          initialTabOverride,
+        });
       } catch (err) {
         showToast(
           `워크스페이스 연결 오류: ${err instanceof Error ? err.message : String(err)}`,
@@ -302,6 +411,11 @@ export function App() {
       const first = Array.isArray(uris) && uris.length > 0 ? uris[0] : null;
       if (!first) {
         syncEpochRef.current += 1;
+        setWorkspacePreset(null);
+        workspacePresetRef.current = null;
+        setChangeScopeState(readFallbackChangeScope());
+        setHideTestsState(readFallbackHideTests());
+        setAiDeliveryModeState(readFallbackAiDeliveryMode());
         target.clearWorkspace();
         files.clear();
         issues.clear();
@@ -314,6 +428,7 @@ export function App() {
       try {
         const res = await apiFetch<{
           git: GitInfo;
+          workspacePreset?: WorkspacePresetResponse | null;
           syncRevision?: { gitRev: number; issuesRev: number };
         }>('/api/workspace', {
           method: 'POST',
@@ -330,7 +445,9 @@ export function App() {
             issuesRev: res.syncRevision.issuesRev,
           };
         }
-        await populateWorkspace(res.git);
+        await populateWorkspace(res.git, {
+          workspacePreset: res.workspacePreset ?? undefined,
+        });
       } catch (err) {
         showToast(
           `워크스페이스 연결 오류: ${err instanceof Error ? err.message : String(err)}`,
@@ -494,15 +611,22 @@ export function App() {
           if (hasWorkspaces) {
             setWorkspaces(sc.workspaces as WorkspaceSummary[]);
           }
-          const initialTab = sc.initialTab;
-          if (
-            initialTab === 'files' ||
-            initialTab === 'issues' ||
-            initialTab === 'git-graph' ||
-            initialTab === 'memo'
-          ) {
-            setActiveTab(initialTab);
+          const rawInitialTab = sc.initialTab;
+          const initialTabOverride: TabId | null =
+            rawInitialTab === 'files' ||
+            rawInitialTab === 'issues' ||
+            rawInitialTab === 'git-graph' ||
+            rawInitialTab === 'memo'
+              ? rawInitialTab
+              : null;
+          if (initialTabOverride) {
+            pendingInitialTabRef.current = initialTabOverride;
+            setActiveTab(initialTabOverride);
           }
+          const toolPreset =
+            sc.workspacePreset && typeof sc.workspacePreset === 'object'
+              ? (sc.workspacePreset as WorkspacePresetResponse)
+              : undefined;
           if (typeof sc.panelConversationId === 'string' && sc.panelConversationId.trim()) {
             panelConversationIdRef.current = sc.panelConversationId.trim();
             setPanelConversationId(panelConversationIdRef.current);
@@ -524,7 +648,11 @@ export function App() {
             const toolGit = sc.git && typeof sc.git === 'object' ? (sc.git as GitInfo) : null;
             if (toolRepoPath !== repoPathRef.current) {
               const openPromise = toolGit?.repoPath
-                ? hydrateWorkspace(toolGit, { skipWorkspacesRefresh: hasWorkspaces })
+                ? hydrateWorkspace(toolGit, {
+                    skipWorkspacesRefresh: hasWorkspaces,
+                    workspacePreset: toolPreset,
+                    initialTabOverride,
+                  })
                 : applyWorkspace([toolRepoPath]);
               void openPromise.then(() => {
                 followResolvedRef.current = repoPathRef.current;
@@ -878,6 +1006,82 @@ export function App() {
     return () => window.removeEventListener('keydown', onKeyDown);
   }, []);
 
+  const handleChangeScope = useCallback((next: ChangeScope) => {
+    setChangeScopeState(next);
+    if (!workspacePresetRef.current?.exists) {
+      writeStoredPref(CHANGE_SCOPE_KEY, next);
+    }
+  }, []);
+
+  const handleToggleHideTests = useCallback(() => {
+    setHideTestsState((prev) => {
+      const next = !prev;
+      if (!workspacePresetRef.current?.exists) {
+        writeStoredPref(HIDE_TESTS_KEY, next ? '1' : '0');
+      }
+      return next;
+    });
+  }, []);
+
+  const handleChangeAiDeliveryMode = useCallback((next: PromptDeliveryMode) => {
+    setAiDeliveryModeState(next);
+    if (!workspacePresetRef.current?.exists) {
+      writeStoredPref(AI_DELIVERY_KEY, next);
+    }
+  }, []);
+
+  const handlePresetChanged = useCallback(
+    (nextRecord: WorkspacePresetResponse) => {
+      const prev = workspacePresetRef.current?.preset;
+      const branchRulesChanged =
+        (prev?.devBranch ?? null) !== (nextRecord.preset.devBranch ?? null) ||
+        (prev?.mainBranch ?? null) !== (nextRecord.preset.mainBranch ?? null);
+      setWorkspacePreset(nextRecord);
+      workspacePresetRef.current = nextRecord;
+      if (nextRecord.exists) {
+        setChangeScopeState(nextRecord.preset.changeScope);
+        setHideTestsState(nextRecord.preset.hideTests);
+        setAiDeliveryModeState(nextRecord.preset.aiDeliveryMode);
+      } else {
+        setChangeScopeState(readFallbackChangeScope());
+        setHideTestsState(readFallbackHideTests());
+        setAiDeliveryModeState(readFallbackAiDeliveryMode());
+      }
+      if (branchRulesChanged) {
+        setBranchPresetRev((n) => n + 1);
+        const gitTarget = activeGitTargetPathRef.current;
+        if (gitTarget && targetHasIssues()) {
+          issues.invalidateLinks(gitTarget);
+        }
+        if (gitTarget && effectiveGitRef.current?.isGitRepo) {
+          graph.invalidate(gitTarget);
+        }
+      }
+    },
+    [
+      activeGitTargetPathRef,
+      effectiveGitRef,
+      graph.invalidate,
+      issues.invalidateLinks,
+      targetHasIssues,
+    ],
+  );
+
+  const quickActions = useMemo<PaletteQuickAction[]>(() => {
+    if (!repoPath) return [];
+    return [
+      {
+        id: 'workspace-presets',
+        title: '워크스페이스 프리셋 설정 열기',
+        subtitle: '기본 탭, 변경 파일 필터, AI 전달 방식, 기준 브랜치 규칙',
+        keywords: ['preset', 'settings', 'branch', '설정', '프리셋', '브랜치'],
+        badge: workspacePreset?.isCustomized ? '적용 중' : undefined,
+        icon: <SlidersHorizontal className="h-3.5 w-3.5 text-[var(--ui-primary)]" />,
+        onSelect: () => setPresetDialogOpen(true),
+      },
+    ];
+  }, [repoPath, workspacePreset?.isCustomized]);
+
   const fileTree = files.fileTree;
   const gitGraph = graph.graph;
   const changedCount =
@@ -888,7 +1092,9 @@ export function App() {
   const openIssuesCount = issues.issues.filter(
     (i) => String(i.state).toUpperCase() !== 'CLOSED',
   ).length;
-  const branchIssueNumber = extractIssueNumberFromBranch(effectiveGit?.branch);
+  const branchIssueNumber = extractIssueNumberFromBranch(effectiveGit?.branch, {
+    branchRules: workspacePreset?.preset ?? null,
+  });
   const canJumpToIssue = Boolean(effectiveGit?.isGitRepo && effectiveGit?.remoteSlug);
 
   return (
@@ -903,6 +1109,7 @@ export function App() {
         followsPanelConversation={Boolean(panelConversationId)}
         loading={loading}
         deletingWorkspacePath={deletingWorkspacePath}
+        presetCustomized={Boolean(workspacePreset?.isCustomized)}
         onSelectWorkspace={(nextPath) => {
           setWorkspaceLocked(true);
           void applyWorkspace([nextPath]);
@@ -915,6 +1122,7 @@ export function App() {
         }}
         onRefresh={refreshAll}
         onOpenCommandPalette={() => setPaletteOpen(true)}
+        onOpenPresetDialog={() => setPresetDialogOpen(true)}
         onJumpToIssue={(num) => void openIssueDetail(num)}
       />
 
@@ -1023,6 +1231,13 @@ export function App() {
             gitBranch={effectiveGit?.branch ?? null}
             canJumpToIssue={canJumpToIssue}
             openFileRequest={fileOpenRequest}
+            changeScope={changeScope}
+            hideTests={hideTests}
+            aiDeliveryMode={aiDeliveryMode}
+            branchPresetRev={branchPresetRev}
+            onChangeScope={handleChangeScope}
+            onToggleHideTests={handleToggleHideTests}
+            onChangeAiDeliveryMode={handleChangeAiDeliveryMode}
             onFileOpened={handleFileOpened}
             onJumpToIssue={jumpToIssueFromFile}
             onJumpToCommit={jumpToCommit}
@@ -1257,6 +1472,24 @@ export function App() {
         onNotify={showToast}
       />
 
+      <WorkspacePresetDialog
+        open={presetDialogOpen}
+        onOpenChange={setPresetDialogOpen}
+        repoPath={repoPath}
+        isGitRepo={Boolean(git?.isGitRepo)}
+        isMultiRepo={Boolean(git?.isMultiRepo)}
+        presetRecord={workspacePreset}
+        currentView={{
+          activeTab,
+          changeScope,
+          hideTests,
+          aiDeliveryMode,
+        }}
+        onSaved={handlePresetChanged}
+        onReset={handlePresetChanged}
+        onNotify={showToast}
+      />
+
       <CommandPalette
         open={paletteOpen}
         onOpenChange={setPaletteOpen}
@@ -1275,6 +1508,7 @@ export function App() {
           }
         }}
         commits={gitGraph?.commits || []}
+        quickActions={quickActions}
         onSelectFile={(path, line) => {
           setActiveTab('files');
           openFileReqSeqRef.current += 1;
