@@ -105,3 +105,15 @@ export function buildDiffActionAttachment(input: {
   fileCount?: number;
   prompt: string;
 }): ChatAttachment;
+
+export function buildCheckFailureAttachment(input: {
+  run: {
+    label?: string;
+    checkId?: string;
+    commandPreview?: string;
+    status?: string;
+    exitCode?: number | null;
+    durationMs?: number | null;
+  };
+  prompt: string;
+}): ChatAttachment;

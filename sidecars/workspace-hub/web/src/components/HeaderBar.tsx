@@ -1,19 +1,23 @@
 import {
   Check,
+  CheckCircle2,
   ChevronDown,
   FolderGit2,
   GitBranch,
+  Loader2,
   Lock,
   RefreshCw,
   Search,
   SlidersHorizontal,
+  Terminal,
   Trash2,
+  XCircle,
 } from 'lucide-react';
 import { useRef, useState } from 'react';
 import { Button } from '@/components/ui/button';
 import { Input } from '@/components/ui/input';
 import { useDismiss } from '@/lib/use-dismiss';
-import type { GitInfo, WorkspaceSummary } from '@/types';
+import type { CheckOverallStatus, GitInfo, WorkspaceSummary } from '@/types';
 
 interface HeaderBarProps {
   repoPath: string | null;
@@ -27,8 +31,14 @@ interface HeaderBarProps {
   loading: boolean;
   deletingWorkspacePath?: string | null;
   presetCustomized?: boolean;
+  checksSummary?: {
+    status: CheckOverallStatus;
+    label: string;
+    hasChecks: boolean;
+  } | null;
   onRefresh: () => void;
   onOpenCommandPalette?: () => void;
+  onOpenChecksDialog?: () => void;
   onOpenPresetDialog?: () => void;
   onSelectWorkspace: (nextPath: string) => void;
   onDeleteWorkspace?: (targetPath: string) => void;
@@ -47,8 +57,10 @@ export function HeaderBar({
   loading,
   deletingWorkspacePath = null,
   presetCustomized = false,
+  checksSummary = null,
   onRefresh,
   onOpenCommandPalette,
+  onOpenChecksDialog,
   onOpenPresetDialog,
   onSelectWorkspace,
   onDeleteWorkspace,
@@ -258,6 +270,38 @@ export function HeaderBar({
         </div>
 
         <div className="flex shrink-0 items-center gap-1">
+          {onOpenChecksDialog &&
+          repoPath &&
+          (checksSummary?.hasChecks || checksSummary?.status !== 'idle') ? (
+            <button
+              type="button"
+              onClick={onOpenChecksDialog}
+              title={`워크스페이스 품질 점검 열기 (${checksSummary?.label || '점검'})`}
+              aria-label={`품질 점검 상태: ${checksSummary?.label || '대기'}`}
+              className={`inline-flex h-7 shrink-0 items-center gap-1 rounded-md border px-2 text-[11px] font-medium transition-colors cursor-pointer ${
+                checksSummary?.status === 'running'
+                  ? 'border-[color-mix(in_srgb,var(--ui-primary)_35%,transparent)] bg-[var(--ui-accent-soft)] text-[var(--ui-primary)]'
+                  : checksSummary?.status === 'passed'
+                    ? 'border-[color-mix(in_srgb,var(--ui-ok)_35%,transparent)] bg-[color-mix(in_srgb,var(--ui-ok)_10%,transparent)] text-[var(--ui-ok)]'
+                    : checksSummary?.status === 'failed'
+                      ? 'border-[color-mix(in_srgb,var(--ui-bad)_35%,transparent)] bg-[color-mix(in_srgb,var(--ui-bad)_10%,transparent)] text-[var(--ui-bad)]'
+                      : 'border-[var(--ui-border)] bg-[var(--ui-subtle)] text-[var(--ui-muted)] hover:bg-[var(--ui-hover)] hover:text-[var(--ui-fg)]'
+              }`}
+            >
+              {checksSummary?.status === 'running' ? (
+                <Loader2 className="h-3 w-3 animate-spin" />
+              ) : checksSummary?.status === 'passed' ? (
+                <CheckCircle2 className="h-3 w-3" />
+              ) : checksSummary?.status === 'failed' ? (
+                <XCircle className="h-3 w-3" />
+              ) : (
+                <Terminal className="h-3 w-3" />
+              )}
+              <span className="font-mono-code tabular hidden min-[420px]:inline max-w-[110px] truncate">
+                {checksSummary?.label || '점검'}
+              </span>
+            </button>
+          ) : null}
           {onOpenCommandPalette ? (
             <button
               type="button"

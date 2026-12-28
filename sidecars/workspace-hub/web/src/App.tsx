@@ -1,5 +1,6 @@
-import { GitBranch, SlidersHorizontal } from 'lucide-react';
+import { GitBranch, Play, SlidersHorizontal, Terminal } from 'lucide-react';
 import { lazy, Suspense, useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import { ChecksDialog } from '@/components/ChecksDialog';
 import { CommandPalette, type PaletteQuickAction } from '@/components/CommandPalette';
 import { FileExplorerTab } from '@/components/FileExplorerTab';
 import { GitGraphTab } from '@/components/GitGraphTab';
@@ -14,6 +15,7 @@ import { GIT_GRAPH_PAGE_SIZE, useGitGraph } from '@/hooks/useGitGraph';
 import { useIssues } from '@/hooks/useIssues';
 import { useMemos } from '@/hooks/useMemos';
 import { useRepoTarget } from '@/hooks/useRepoTarget';
+import { useWorkspaceChecks } from '@/hooks/useWorkspaceChecks';
 import type { PromptDeliveryMode } from '@/lib/notify';
 import {
   apiFetch,
@@ -46,6 +48,7 @@ import type {
 import { extractIssueNumberFromBranch } from '../../../../src/issue-links.mjs';
 import { formatMemoIssueDraft } from '../../../../src/memo-links.mjs';
 import { computeSyncPollDelayMs, SYNC_BASE_INTERVAL_MS } from '../../../../src/sync-schedule.mjs';
+import { formatDurationMs } from '../../../../src/workspace-checks-format.mjs';
 
 // The memo editor pulls in CodeMirror; load it only once the memo tab is first opened.
 const MemoTab = lazy(() => import('@/components/MemoTab').then((m) => ({ default: m.MemoTab })));
@@ -122,6 +125,7 @@ export function App() {
   }>({ open: false, issueNumber: null });
   const [stashDialogOpen, setStashDialogOpen] = useState(false);
   const [stashCount, setStashCount] = useState(0);
+  const [checksDialogOpen, setChecksDialogOpen] = useState(false);
   const [presetDialogOpen, setPresetDialogOpen] = useState(false);
   const [workspacePreset, setWorkspacePreset] = useState<WorkspacePresetResponse | null>(null);
   const [branchPresetRev, setBranchPresetRev] = useState(0);
@@ -171,6 +175,7 @@ export function App() {
   const memos = useMemos();
   const { repoPath, git, subRepos, activeSubRepo, activeGitTargetPath, effectiveGit } = target;
   const { repoPathRef, activeGitTargetPathRef, effectiveGitRef } = target;
+  const checks = useWorkspaceChecks(activeGitTargetPath || repoPath, showToast);
 
   const setActiveTab = useCallback((next: TabId) => {
     activeTabRef.current = next;
@@ -1219,9 +1224,48 @@ export function App() {
     ],
   );
 
+  const checksSummary = useMemo(() => {
+    const runs = Object.values(checks.runsByCheckId);
+    if (checks.isRunning) {
+      const activeRun = checks.activeCheckId ? checks.runsByCheckId[checks.activeCheckId] : null;
+      return {
+        status: 'running' as const,
+        label: activeRun ? `${activeRun.label}…` : '실행 중…',
+        hasChecks: checks.checks.length > 0,
+      };
+    }
+    const failedCount = runs.filter(
+      (r) => r.status === 'failed' || r.status === 'timed_out',
+    ).length;
+    const passedCount = runs.filter((r) => r.status === 'passed').length;
+    const lastEnded = runs
+      .filter((r) => r.endedAt)
+      .sort((a, b) => String(b.endedAt || '').localeCompare(String(a.endedAt || '')))[0];
+    const durText = lastEnded ? formatDurationMs(lastEnded.durationMs) : '';
+    if (failedCount > 0) {
+      return {
+        status: 'failed' as const,
+        label: `실패 ${failedCount}${durText ? ` · ${durText}` : ''}`,
+        hasChecks: checks.checks.length > 0,
+      };
+    }
+    if (passedCount > 0) {
+      return {
+        status: 'passed' as const,
+        label: `통과 ${passedCount}/${checks.checks.length || passedCount}${durText ? ` · ${durText}` : ''}`,
+        hasChecks: checks.checks.length > 0,
+      };
+    }
+    return {
+      status: 'idle' as const,
+      label: '점검',
+      hasChecks: checks.checks.length > 0,
+    };
+  }, [checks.checks.length, checks.runsByCheckId, checks.isRunning, checks.activeCheckId]);
+
   const quickActions = useMemo<PaletteQuickAction[]>(() => {
     if (!repoPath) return [];
-    return [
+    const actions: PaletteQuickAction[] = [
       {
         id: 'workspace-presets',
         title: '워크스페이스 프리셋 설정 열기',
@@ -1231,8 +1275,31 @@ export function App() {
         icon: <SlidersHorizontal className="h-3.5 w-3.5 text-[var(--ui-primary)]" />,
         onSelect: () => setPresetDialogOpen(true),
       },
+      {
+        id: 'workspace-checks-dashboard',
+        title: '품질 점검 대시보드 열기',
+        subtitle: '테스트·타입·린트·빌드 실행 상태 및 출력 로그 확인',
+        keywords: ['check', 'test', 'typecheck', 'lint', 'build', '점검', '테스트', '빌드'],
+        badge: checksSummary.status === 'idle' ? undefined : checksSummary.label,
+        icon: <Terminal className="h-3.5 w-3.5 text-[var(--ui-primary)]" />,
+        onSelect: () => setChecksDialogOpen(true),
+      },
     ];
-  }, [repoPath, workspacePreset?.isCustomized]);
+    for (const item of checks.checks.filter((c) => c.primary)) {
+      actions.push({
+        id: `run-check:${item.id}`,
+        title: `점검 실행: ${item.label}`,
+        subtitle: item.commandPreview,
+        keywords: ['check', 'run', item.category, item.label, '점검', '실행'],
+        icon: <Play className="h-3.5 w-3.5 text-[var(--ui-ok)]" />,
+        onSelect: () => {
+          setChecksDialogOpen(true);
+          void checks.runCheck(item.id);
+        },
+      });
+    }
+    return actions;
+  }, [repoPath, workspacePreset?.isCustomized, checksSummary, checks.checks, checks.runCheck]);
 
   const fileTree = files.fileTree;
   const gitGraph = graph.graph;
@@ -1262,6 +1329,7 @@ export function App() {
         loading={loading}
         deletingWorkspacePath={deletingWorkspacePath}
         presetCustomized={Boolean(workspacePreset?.isCustomized)}
+        checksSummary={checksSummary}
         onSelectWorkspace={(nextPath) => {
           setWorkspaceLocked(true);
           void applyWorkspace([nextPath]);
@@ -1274,6 +1342,7 @@ export function App() {
         }}
         onRefresh={refreshAll}
         onOpenCommandPalette={() => setPaletteOpen(true)}
+        onOpenChecksDialog={() => setChecksDialogOpen(true)}
         onOpenPresetDialog={() => setPresetDialogOpen(true)}
         onJumpToIssue={(num) => void openIssueDetail(num)}
       />
@@ -1679,6 +1748,28 @@ export function App() {
             setActiveTab('files');
           }
         }}
+        onNotify={showToast}
+      />
+
+      <ChecksDialog
+        open={checksDialogOpen}
+        onOpenChange={setChecksDialogOpen}
+        repoPath={activeGitTargetPath || repoPath}
+        branch={effectiveGit?.branch ?? null}
+        subRepos={subRepos}
+        selectedSubRepoPath={activeSubRepo?.repoPath ?? null}
+        onSelectSubRepo={handleSelectSubRepo}
+        checks={checks.checks}
+        runsByCheckId={checks.runsByCheckId}
+        activeCheckId={checks.activeCheckId}
+        isRunning={checks.isRunning}
+        overallStatus={checks.overallStatus}
+        loading={checks.loading}
+        defaultDeliveryMode={aiDeliveryMode}
+        onRunCheck={checks.runCheck}
+        onRunAll={checks.runAll}
+        onCancel={checks.cancel}
+        onRefresh={() => void checks.refresh()}
         onNotify={showToast}
       />
 

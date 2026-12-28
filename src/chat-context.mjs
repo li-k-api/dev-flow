@@ -267,3 +267,38 @@ export function buildDiffActionAttachment({ kind, bundle = null, fileCount, prom
     description: descParts.join(' · '),
   };
 }
+
+/**
+ * Build a chat attachment descriptor for a failed/timed-out workspace quality check log.
+ *
+ * @param {{
+ *   run: {
+ *     label?: string,
+ *     checkId?: string,
+ *     commandPreview?: string,
+ *     status?: string,
+ *     exitCode?: number | null,
+ *     durationMs?: number | null,
+ *   },
+ *   prompt: string,
+ * }} input
+ */
+export function buildCheckFailureAttachment({ run, prompt }) {
+  const name = run?.label || run?.checkId || 'check';
+  const statusTag = run?.status === 'timed_out' ? '시간 초과' : '점검 실패';
+  const descParts = [statusTag];
+  if (run?.commandPreview) descParts.push(run.commandPreview);
+  if (typeof run?.exitCode === 'number') descParts.push(`exit ${run.exitCode}`);
+  if (typeof run?.durationMs === 'number' && Number.isFinite(run.durationMs)) {
+    descParts.push(
+      run.durationMs < 1000
+        ? `${Math.round(run.durationMs)}ms`
+        : `${(run.durationMs / 1000).toFixed(1)}s`,
+    );
+  }
+  return {
+    comment: prompt,
+    label: `${statusTag} · ${name}`,
+    description: descParts.join(' · '),
+  };
+}

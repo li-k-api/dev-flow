@@ -10,6 +10,7 @@ import { createGitWatcherManager } from '../../src/git-watcher.mjs';
 import { githubClient } from '../../src/github.mjs';
 import { resolveAppDataDir, resolveDataDir } from '../../src/paths.mjs';
 import { createAgentRefresh } from './server/agent-refresh.mjs';
+import { createChecksRunner } from './server/checks-runner.mjs';
 import { createEventHub } from './server/events.mjs';
 import { sendJson } from './server/http.mjs';
 import { createIssuesCache } from './server/issues-cache.mjs';
@@ -17,6 +18,7 @@ import { createPreviewAuth } from './server/preview-auth.mjs';
 import { createRepoContext } from './server/repo-context.mjs';
 import { createRouter } from './server/router.mjs';
 import { registerCapturesRoutes } from './server/routes/captures.mjs';
+import { registerChecksRoutes } from './server/routes/checks.mjs';
 import { registerFilesRoutes } from './server/routes/files.mjs';
 import { registerGitRoutes } from './server/routes/git.mjs';
 import { registerIssuesRoutes } from './server/routes/issues.mjs';
@@ -91,6 +93,7 @@ export function createSidecarServer(options = {}) {
   broadcastGitChangedRef = broadcastGitChanged;
 
   const issues = createIssuesCache({ dataDir, github, now, broadcastEvent });
+  const checksRunner = createChecksRunner({ now, ...(options.checksRunnerOptions || {}) });
   const resolveWorkspaceRoot = createWorkspaceRootResolver(dataDir);
   const { previewKeyedUrl, parseRawFileUrl, validateToken } = createPreviewAuth({
     token,
@@ -135,6 +138,7 @@ export function createSidecarServer(options = {}) {
     parseRawFileUrl,
     issueGitLinksCache,
     fileBlameCache,
+    checksRunner,
     ...issues,
   };
 
@@ -143,6 +147,7 @@ export function createSidecarServer(options = {}) {
   registerWorkspaceRoutes(router, ctx);
   registerFilesRoutes(router, ctx);
   registerCapturesRoutes(router, ctx);
+  registerChecksRoutes(router, ctx);
   registerGitRoutes(router, ctx);
   registerIssuesRoutes(router, ctx);
   registerMemosRoutes(router, ctx);
@@ -195,6 +200,7 @@ export function createSidecarServer(options = {}) {
   }
 
   async function stop() {
+    checksRunner.disposeAll();
     syncState.close();
     gitWatcher?.closeAll();
     agentEventWatcher?.close();

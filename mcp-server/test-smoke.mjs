@@ -252,6 +252,23 @@ try {
   assert.equal(memoRes.structuredContent.ok, true);
   assert.ok(Array.isArray(memoRes.structuredContent.data.notes));
 
+  // Verify /api/checks discovers safe scripts and excludes dev/fix scripts
+  const checksRes = await rpc('tools/call', {
+    name: 'devflow_rpc',
+    arguments: {
+      method: 'GET',
+      path: `/api/checks?repoPath=${encodeURIComponent(process.cwd())}`,
+    },
+  });
+  assert.equal(checksRes.structuredContent.ok, true);
+  const checkIds = checksRes.structuredContent.data.checks.map((c) => c.id);
+  assert.ok(checkIds.includes('npm:test'));
+  assert.ok(checkIds.includes('npm:typecheck'));
+  assert.ok(checkIds.includes('npm:check'));
+  assert.ok(checkIds.includes('npm:build'));
+  assert.equal(checkIds.includes('npm:dev'), false);
+  assert.equal(checkIds.includes('npm:check:fix'), false);
+
   // Test raw dataUrl conversion
   const logoRes = await rpc('tools/call', {
     name: 'devflow_rpc',

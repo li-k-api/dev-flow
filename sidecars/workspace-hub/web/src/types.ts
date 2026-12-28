@@ -648,6 +648,49 @@ export interface GitBranchesResponse {
   remote: string[];
 }
 
+export type CheckCategory = 'test' | 'typecheck' | 'lint' | 'build';
+export type CheckRunStatus = 'running' | 'passed' | 'failed' | 'cancelled' | 'timed_out';
+export type CheckOverallStatus = 'idle' | 'running' | 'passed' | 'failed';
+
+export interface WorkspaceCheckItem {
+  id: string;
+  category: CheckCategory;
+  label: string;
+  source: string;
+  commandPreview: string;
+  primary: boolean;
+}
+
+export interface CheckRunRecord {
+  runId: string;
+  checkId: string;
+  category: CheckCategory;
+  label: string;
+  commandPreview: string;
+  status: CheckRunStatus;
+  startedAt: string;
+  endedAt: string | null;
+  durationMs: number;
+  exitCode: number | null;
+  signal: string | null;
+  output: string;
+  outputTruncated: boolean;
+  summary: string;
+}
+
+export interface WorkspaceChecksStatusResponse {
+  repoPath: string;
+  activeRunId: string | null;
+  activeCheckId: string | null;
+  batchRunning: boolean;
+  overallStatus: CheckOverallStatus;
+  runsByCheckId: Record<string, CheckRunRecord>;
+}
+
+export interface WorkspaceChecksResponse extends WorkspaceChecksStatusResponse {
+  checks: WorkspaceCheckItem[];
+}
+
 export interface DeleteWorkspaceResponse {
   ok: boolean;
   removedPath: string;

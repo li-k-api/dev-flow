@@ -3934,4 +3934,128 @@ describe('sidecar HTTP + SSE server', () => {
       rmSync(mRepoDir, { recursive: true, force: true });
     }
   });
+
+  it('runs whitelisted checks, rejects unknown scripts, supports cancellation and timeout', async () => {
+    const cDataDir = mkdtempSync(join(tmpdir(), 'sidecar-checks-data-'));
+    const cRepoDir = realpathSync(mkdtempSync(join(tmpdir(), 'sidecar-checks-repo-')));
+    writeFileSync(
+      join(cRepoDir, 'package.json'),
+      JSON.stringify({
+        name: 'checks-demo',
+        scripts: {
+          test: 'node -e "console.log(\'PASS_OK\')"',
+          typecheck: 'node -e "console.error(\'TYPE_BOOM\'); process.exit(2)"',
+          lint: 'node -e "setTimeout(() => console.log(\'SLOW_DONE\'), 5000)"',
+          deploy: 'node -e "console.log(\'SHOULD_NOT_RUN\')"',
+        },
+      }),
+    );
+
+    const cServer = createSidecarServer({
+      port: 0,
+      token,
+      dataDir: cDataDir,
+      watchGit: false,
+      checksRunnerOptions: { timeoutMs: 800, killGraceMs: 200 },
+      git: {
+        resolveGitRepo: async () => ({
+          isGitRepo: true,
+          repoPath: cRepoDir,
+          branch: 'feat/17',
+          headSha: 'abc',
+          shortSha: 'abc',
+          isMerge: false,
+          dirtyCount: 0,
+          remoteSlug: null,
+        }),
+      },
+      github: {},
+    });
+    const { port: cPort } = await cServer.start();
+    const cBase = `http://127.0.0.1:${cPort}`;
+    const headers = { 'X-Sidecar-Token': token, 'Content-Type': 'application/json' };
+
+    const waitForIdle = async () => {
+      const deadline = Date.now() + 5000;
+      while (Date.now() < deadline) {
+        const st = await (
+          await fetch(`${cBase}/api/checks/status?repoPath=${encodeURIComponent(cRepoDir)}`, {
+            headers,
+          })
+        ).json();
+        if (!st.activeRunId && !st.batchRunning) return st;
+        await new Promise((r) => setTimeout(r, 40));
+      }
+      throw new Error('Timed out waiting for check run to settle');
+    };
+
+    try {
+      const list = await (
+        await fetch(`${cBase}/api/checks?repoPath=${encodeURIComponent(cRepoDir)}`, { headers })
+      ).json();
+      assert.deepEqual(
+        list.checks.map((c) => c.id),
+        ['npm:test', 'npm:typecheck', 'npm:lint'],
+      );
+
+      // Reject non-whitelisted script
+      const blocked = await fetch(`${cBase}/api/checks/run`, {
+        method: 'POST',
+        headers,
+        body: JSON.stringify({ repoPath: cRepoDir, checkId: 'npm:deploy' }),
+      });
+      assert.equal(blocked.status, 400);
+
+      // Passing script
+      const passStart = await fetch(`${cBase}/api/checks/run`, {
+        method: 'POST',
+        headers,
+        body: JSON.stringify({ repoPath: cRepoDir, checkId: 'npm:test' }),
+      });
+      assert.equal(passStart.status, 202);
+      const passDone = await waitForIdle();
+      assert.equal(passDone.runsByCheckId['npm:test'].status, 'passed');
+      assert.match(passDone.runsByCheckId['npm:test'].output, /PASS_OK/);
+
+      // Failing script
+      await fetch(`${cBase}/api/checks/run`, {
+        method: 'POST',
+        headers,
+        body: JSON.stringify({ repoPath: cRepoDir, checkId: 'npm:typecheck' }),
+      });
+      const failDone = await waitForIdle();
+      assert.equal(failDone.runsByCheckId['npm:typecheck'].status, 'failed');
+      assert.equal(failDone.runsByCheckId['npm:typecheck'].exitCode, 2);
+      assert.match(failDone.runsByCheckId['npm:typecheck'].output, /TYPE_BOOM/);
+
+      // Cancel slow script
+      await fetch(`${cBase}/api/checks/run`, {
+        method: 'POST',
+        headers,
+        body: JSON.stringify({ repoPath: cRepoDir, checkId: 'npm:lint' }),
+      });
+      await new Promise((r) => setTimeout(r, 80));
+      const cancelRes = await fetch(`${cBase}/api/checks/cancel`, {
+        method: 'POST',
+        headers,
+        body: JSON.stringify({ repoPath: cRepoDir }),
+      });
+      assert.equal(cancelRes.status, 200);
+      const cancelDone = await waitForIdle();
+      assert.equal(cancelDone.runsByCheckId['npm:lint'].status, 'cancelled');
+
+      // Timeout slow script
+      await fetch(`${cBase}/api/checks/run`, {
+        method: 'POST',
+        headers,
+        body: JSON.stringify({ repoPath: cRepoDir, checkId: 'npm:lint' }),
+      });
+      const timeoutDone = await waitForIdle();
+      assert.equal(timeoutDone.runsByCheckId['npm:lint'].status, 'timed_out');
+    } finally {
+      await cServer.stop();
+      rmSync(cDataDir, { recursive: true, force: true });
+      rmSync(cRepoDir, { recursive: true, force: true });
+    }
+  });
 });
