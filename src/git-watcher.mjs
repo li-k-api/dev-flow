@@ -69,7 +69,7 @@ export function createGitWatcherManager({
     return { gitDir, gitCommonDir };
   }
 
-  async function computeSnapshot(repoPath, gitDir) {
+  async function computeSnapshot(repoPath, gitDir, gitCommonDir) {
     let headRaw = '';
     try {
       const headFile = join(gitDir, 'HEAD');
@@ -80,6 +80,16 @@ export function createGitWatcherManager({
       // Fall back to git commands below
     }
 
+    let stashLogRaw = '';
+    try {
+      const stashLogFile = join(gitCommonDir || gitDir, 'logs', 'refs', 'stash');
+      if (existsSync(stashLogFile)) {
+        stashLogRaw = readFileSync(stashLogFile, 'utf-8');
+      }
+    } catch {
+      // Ignore stash log read errors
+    }
+
     const [headSha, branch, showRef, statusPorcelain] = await Promise.all([
       runGitSafe(repoPath, ['rev-parse', 'HEAD']),
       runGitSafe(repoPath, ['rev-parse', '--abbrev-ref', 'HEAD']),
@@ -88,7 +98,9 @@ export function createGitWatcherManager({
     ]);
 
     return {
-      refsFingerprint: hashText(`${headRaw}\n${headSha.trim()}\n${branch.trim()}\n${showRef}`),
+      refsFingerprint: hashText(
+        `${headRaw}\n${headSha.trim()}\n${branch.trim()}\n${showRef}\n${stashLogRaw}`,
+      ),
       workingTreeFingerprint: hashText(statusPorcelain),
     };
   }
@@ -127,7 +139,7 @@ export function createGitWatcherManager({
 
       entry.checking = true;
       try {
-        const next = await computeSnapshot(repoPath, entry.gitDir);
+        const next = await computeSnapshot(repoPath, entry.gitDir, entry.gitCommonDir);
         if (entry.disposed || closedAll || !entries.has(repoPath)) return;
 
         const prev = entry.snapshot;
@@ -168,6 +180,21 @@ export function createGitWatcherManager({
         });
         rootWatcher.on('error', () => {});
         entry.watchers.push(rootWatcher);
+      } catch {
+        // Ignore watch errors
+      }
+    }
+
+    const refsLogDir = join(gitCommonDir, 'logs', 'refs');
+    if (existsSync(refsLogDir)) {
+      try {
+        const stashWatcher = watch(refsLogDir, { persistent: false }, (_eventType, filename) => {
+          const name = typeof filename === 'string' ? filename : null;
+          if (name && name !== 'stash') return;
+          scheduleCheck(repoPath);
+        });
+        stashWatcher.on('error', () => {});
+        entry.watchers.push(stashWatcher);
       } catch {
         // Ignore watch errors
       }
@@ -249,7 +276,7 @@ export function createGitWatcherManager({
 
     entry.gitDir = dirs.gitDir;
     entry.gitCommonDir = dirs.gitCommonDir;
-    entry.snapshot = await computeSnapshot(repoPath, dirs.gitDir);
+    entry.snapshot = await computeSnapshot(repoPath, dirs.gitDir, dirs.gitCommonDir);
     if (entry.disposed || closedAll || entries.get(repoPath) !== entry) {
       if (entries.get(repoPath) === entry) {
         entries.delete(repoPath);

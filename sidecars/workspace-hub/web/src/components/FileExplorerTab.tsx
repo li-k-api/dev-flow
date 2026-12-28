@@ -1,4 +1,6 @@
 import {
+  AlertTriangle,
+  Archive,
   ChevronDown,
   ChevronsDownUp,
   Eye,
@@ -70,6 +72,9 @@ interface FileExplorerTabProps {
   loading: boolean;
   includeIgnored: boolean;
   isActive?: boolean;
+  stashCount?: number;
+  gitBranch?: string | null;
+  onOpenStashDialog?: () => void;
   onToggleIncludeIgnored: () => void;
   onRefreshTree: () => void;
   onNotify: (msg: string, isError?: boolean) => void;
@@ -139,6 +144,9 @@ export function FileExplorerTab({
   loading,
   includeIgnored,
   isActive = true,
+  stashCount = 0,
+  gitBranch = null,
+  onOpenStashDialog,
   onToggleIncludeIgnored,
   onRefreshTree,
   onNotify,
@@ -289,6 +297,51 @@ export function FileExplorerTab({
   const trimmedSearch = searchQuery.trim();
   const isServerSearchActive = trimmedSearch.length > 0;
   const workingChangedFiles = useMemo(() => treeData?.changedFiles || [], [treeData]);
+  const conflictFiles = useMemo(
+    () => workingChangedFiles.filter((f) => f.status === 'U'),
+    [workingChangedFiles],
+  );
+  const conflictOpLabel =
+    treeData?.gitOperation === 'merge'
+      ? 'Merge 충돌'
+      : treeData?.gitOperation === 'rebase'
+        ? 'Rebase 충돌'
+        : treeData?.gitOperation === 'cherry-pick'
+          ? 'Cherry-pick 충돌'
+          : treeData?.gitOperation === 'revert'
+            ? 'Revert 충돌'
+            : '충돌 발생';
+
+  const requestConflictHelp = useCallback(async () => {
+    if (conflictFiles.length === 0) return;
+    const fullLines = conflictFiles.map((f) => {
+      const fullPath = rootPath ? `${rootPath}/${f.path}` : f.path;
+      return `- \`${fullPath}\``;
+    });
+    const prompt = [
+      `현재 저장소에서 **${conflictOpLabel}**이 발생했습니다. 아래 충돌 파일들을 확인하고 안전하게 충돌을 해결해 주세요.`,
+      gitBranch ? `- 브랜치: \`${gitBranch}\`` : '',
+      `- 충돌 파일 (${conflictFiles.length}개):`,
+      ...fullLines,
+      '',
+      '각 파일의 `<<<<<<<`, `=======`, `>>>>>>>` 마커와 양쪽 변경 의도를 파악해 병합안을 제안하거나 바로 정리해 주세요.',
+    ]
+      .filter(Boolean)
+      .join('\n');
+    const attachment = buildDiffActionAttachment({
+      kind: 'conflict-help',
+      fileCount: conflictFiles.length,
+      prompt,
+    });
+    await dispatchPromptOrAttach({
+      delivery: aiDeliveryMode,
+      prompt,
+      attachment,
+      label: attachment.label || `충돌 해결 · 파일 ${conflictFiles.length}개`,
+      onNotify,
+    });
+  }, [conflictFiles, rootPath, conflictOpLabel, gitBranch, aiDeliveryMode, onNotify]);
+
   const scopeFiles = useMemo<ChangedFileSummary[]>(
     () => (changeScope === 'pr' ? branchFiles || [] : workingChangedFiles),
     [changeScope, branchFiles, workingChangedFiles],
@@ -727,6 +780,24 @@ export function FileExplorerTab({
               >
                 <FolderPlus className="h-3.5 w-3.5" />
               </Button>
+              {onOpenStashDialog && (treeData?.isGitRepo || treeData?.isMultiRepo) ? (
+                <Button
+                  type="button"
+                  variant={stashCount > 0 ? 'secondary' : 'ghost'}
+                  size="sm"
+                  onClick={onOpenStashDialog}
+                  title="Git 스태시(Stash) 보관·적용·삭제"
+                  aria-label="스태시 관리"
+                >
+                  <Archive className="h-3.5 w-3.5" />
+                  Stash
+                  {stashCount > 0 ? (
+                    <span className="font-mono-code tabular text-[10.5px] text-[var(--ui-primary)]">
+                      {stashCount}
+                    </span>
+                  ) : null}
+                </Button>
+              ) : null}
               <Button
                 type="button"
                 variant={includeIgnored ? 'secondary' : 'ghost'}
@@ -767,6 +838,47 @@ export function FileExplorerTab({
             />
           </div>
         </div>
+
+        {/* Conflict Banner */}
+        {conflictFiles.length > 0 ? (
+          <div
+            role="alert"
+            className="shrink-0 space-y-1.5 border-b border-[color-mix(in_srgb,var(--ui-bad)_35%,transparent)] bg-[color-mix(in_srgb,var(--ui-bad)_8%,transparent)] px-3.5 py-2 text-xs"
+          >
+            <div className="flex flex-wrap items-center justify-between gap-1.5">
+              <span className="inline-flex items-center gap-1.5 font-semibold text-[var(--ui-bad)]">
+                <AlertTriangle className="h-3.5 w-3.5 shrink-0" />
+                {conflictOpLabel} ({conflictFiles.length}개 파일)
+              </span>
+              <Button
+                type="button"
+                variant="secondary"
+                size="sm"
+                onClick={() => void requestConflictHelp()}
+                className="h-6 border-[color-mix(in_srgb,var(--ui-bad)_35%,transparent)] px-2 text-[11px] text-[var(--ui-bad)] hover:bg-[color-mix(in_srgb,var(--ui-bad)_14%,transparent)]"
+              >
+                <Sparkles className="h-3 w-3" />
+                AI 충돌 해결 요청
+              </Button>
+            </div>
+            <div className="flex flex-wrap items-center gap-1">
+              {conflictFiles.map((f) => {
+                const name = f.path.split('/').pop() || f.path;
+                return (
+                  <button
+                    key={f.path}
+                    type="button"
+                    onClick={() => openFile(f.path, 'code')}
+                    title={`${f.path} 열기`}
+                    className="font-mono-code max-w-[200px] truncate rounded border border-[color-mix(in_srgb,var(--ui-bad)_35%,transparent)] bg-[var(--ui-card)] px-1.5 py-0.5 text-[10.5px] text-[var(--ui-bad)] transition-colors hover:bg-[var(--ui-hover)] cursor-pointer"
+                  >
+                    {name}
+                  </button>
+                );
+              })}
+            </div>
+          </div>
+        ) : null}
 
         {/* File Tree / Search Results */}
         <div

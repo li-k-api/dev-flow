@@ -1349,4 +1349,115 @@ describe('git & github adapters', () => {
       rmSync(repoDir, { recursive: true, force: true });
     }
   });
+
+  it('supports stash push/list/show/apply/pop/drop, conflict detection, and repo operation state', async () => {
+    const repoDir = realpathSync(mkdtempSync(join(tmpdir(), 'git-stash-int-')));
+    const run = (args) =>
+      execFileSync('git', args, {
+        cwd: repoDir,
+        encoding: 'utf-8',
+        env: {
+          ...process.env,
+          GIT_AUTHOR_NAME: 'Tester',
+          GIT_AUTHOR_EMAIL: 'tester@example.com',
+          GIT_COMMITTER_NAME: 'Tester',
+          GIT_COMMITTER_EMAIL: 'tester@example.com',
+        },
+      }).trim();
+
+    try {
+      run(['init', '-b', 'main']);
+      writeFileSync(join(repoDir, 'file.txt'), 'base\n');
+      run(['add', '.']);
+      run(['commit', '-m', 'chore: init']);
+
+      const git = createGitClient();
+      assert.equal(await git.getRepoOperationState(repoDir), null);
+      assert.deepEqual(await git.listStashes(repoDir), []);
+
+      // Clean working tree returns created: false
+      const emptyPush = await git.createStash(repoDir, { message: 'empty' });
+      assert.deepEqual(emptyPush, { created: false, reason: 'nothing_to_stash' });
+
+      // Stash tracked edit + untracked file
+      writeFileSync(join(repoDir, 'file.txt'), 'stash-version\n');
+      writeFileSync(join(repoDir, 'scratch.txt'), 'temp\n');
+      const pushRes = await git.createStash(repoDir, {
+        message: '작업 임시 보관',
+        includeUntracked: true,
+      });
+      assert.equal(pushRes.created, true);
+
+      const stashes = await git.listStashes(repoDir);
+      assert.equal(stashes.length, 1);
+      assert.equal(stashes[0].ref, 'stash@{0}');
+      assert.equal(stashes[0].branch, 'main');
+      assert.equal(stashes[0].message, '작업 임시 보관');
+
+      const detail = await git.getStashDetail(repoDir, 'stash@{0}');
+      assert.ok(detail.files.some((f) => f.path === 'file.txt'));
+      assert.ok(detail.files.some((f) => f.path === 'scratch.txt'));
+
+      // Invalid ref is rejected with 400
+      await assert.rejects(
+        () => git.getStashDetail(repoDir, 'HEAD'),
+        (err) => err.status === 400,
+      );
+      await assert.rejects(
+        () => git.dropStash(repoDir, 'stash@{0}; rm -rf'),
+        (err) => err.status === 400,
+      );
+
+      // Apply preserves stash
+      const applyOk = await git.applyStash(repoDir, 'stash@{0}', { pop: false });
+      assert.equal(applyOk.conflict, false);
+      assert.equal(applyOk.dropped, false);
+      assert.equal((await git.listStashes(repoDir)).length, 1);
+
+      // Reset working tree, then pop removes stash
+      run(['checkout', '--', 'file.txt']);
+      rmSync(join(repoDir, 'scratch.txt'));
+      const popOk = await git.applyStash(repoDir, 'stash@{0}', { pop: true });
+      assert.equal(popOk.conflict, false);
+      assert.equal(popOk.dropped, true);
+      assert.equal((await git.listStashes(repoDir)).length, 0);
+
+      // Induce a real stash pop conflict and confirm stash is preserved
+      run(['checkout', '--', 'file.txt']);
+      rmSync(join(repoDir, 'scratch.txt'));
+      writeFileSync(join(repoDir, 'file.txt'), 'conflicting-stash\n');
+      await git.createStash(repoDir, { message: 'conflict test', includeUntracked: false });
+      writeFileSync(join(repoDir, 'file.txt'), 'main-new\n');
+      run(['add', 'file.txt']);
+      run(['commit', '-m', 'feat: advance main']);
+      const conflictRes = await git.applyStash(repoDir, 'stash@{0}', { pop: true });
+      assert.equal(conflictRes.conflict, true);
+      assert.equal(conflictRes.dropped, false);
+      assert.deepEqual(conflictRes.conflictFiles, ['file.txt']);
+      assert.equal((await git.listStashes(repoDir)).length, 1);
+
+      // Drop stash cleanly
+      await git.dropStash(repoDir, 'stash@{0}');
+      assert.equal((await git.listStashes(repoDir)).length, 0);
+
+      // Clean conflict and test real merge operation detection
+      run(['reset', '--hard', 'HEAD']);
+      run(['checkout', '-b', 'feat/conflict']);
+      writeFileSync(join(repoDir, 'file.txt'), 'feature-line\n');
+      run(['add', 'file.txt']);
+      run(['commit', '-m', 'feat: branch edit']);
+      run(['checkout', 'main']);
+      writeFileSync(join(repoDir, 'file.txt'), 'main-line\n');
+      run(['add', 'file.txt']);
+      run(['commit', '-m', 'feat: main edit']);
+      try {
+        run(['merge', 'feat/conflict']);
+      } catch {
+        // expected conflict
+      }
+      assert.equal(await git.getRepoOperationState(repoDir), 'merge');
+    } finally {
+      rmSync(repoDir, { recursive: true, force: true });
+    }
+  });
 });

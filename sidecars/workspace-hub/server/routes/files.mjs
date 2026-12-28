@@ -136,10 +136,26 @@ export function registerFilesRoutes(router, ctx) {
       statusEntries: statusFiles,
       subRepoByRelPath: subRepoByRelPath.size > 0 ? subRepoByRelPath : null,
     });
+    let gitOperation = null;
+    if (
+      statusFiles.some((f) => f?.status === 'U') &&
+      typeof git.getRepoOperationState === 'function'
+    ) {
+      if (gitInfo.isGitRepo && gitInfo.repoPath) {
+        gitOperation = await git.getRepoOperationState(gitInfo.repoPath).catch(() => null);
+      } else if (gitInfo.isMultiRepo) {
+        const conflictSubRel = statusFiles.find((f) => f?.status === 'U' && f?.subRepo)?.subRepo;
+        const conflictSub = conflictSubRel ? subRepoByRelPath.get(conflictSubRel) : null;
+        if (conflictSub?.repoPath) {
+          gitOperation = await git.getRepoOperationState(conflictSub.repoPath).catch(() => null);
+        }
+      }
+    }
     sendJson(res, 200, {
       isGitRepo: Boolean(gitInfo.isGitRepo),
       isMultiRepo: Boolean(gitInfo.isMultiRepo),
       subRepos: enrichedSubRepos,
+      gitOperation,
       ...treePayload,
     });
     return;

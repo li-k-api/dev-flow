@@ -1,7 +1,7 @@
 import { execFile } from 'node:child_process';
 import { closeSync, existsSync, openSync, readSync, realpathSync } from 'node:fs';
 import { readdir } from 'node:fs/promises';
-import { join, resolve } from 'node:path';
+import { isAbsolute, join, resolve } from 'node:path';
 import { promisify } from 'node:util';
 import { isGeneratedOrLockPath, truncateDiffBundle } from './diff-bundle.mjs';
 import { isTestPath } from './file-changes.mjs';
@@ -10,6 +10,8 @@ import { buildIssueGitIndex, extractIssueNumberFromBranch } from './issue-links.
 const execFileAsync = promisify(execFile);
 const COMMIT_SHA_RE = /^[0-9a-f]{4,40}$/i;
 const SAFE_GIT_REF_RE = /^(?!-)(?!.*\.\.)[A-Za-z0-9._/@+#-]{1,128}$/;
+const STASH_REF_RE = /^stash@\{\d+\}$/;
+const STASH_CONFLICT_ERR_RE = /CONFLICT|could not restore untracked|already exists, no checkout/i;
 const NO_COMMITS_ERR_RE =
   /does not have any commits yet|bad default revision|unknown revision|ambiguous argument 'HEAD'/i;
 const NOT_FOUND_ERR_RE = /unknown revision|bad object|ambiguous argument/i;
@@ -69,6 +71,12 @@ export function findOwningSubRepo(subRepos, relPath) {
 function validateGitRef(ref, label) {
   if (typeof ref !== 'string' || !SAFE_GIT_REF_RE.test(ref)) {
     throw Object.assign(new Error(`Invalid ${label}`), { status: 400 });
+  }
+}
+
+function validateStashRef(ref) {
+  if (typeof ref !== 'string' || !STASH_REF_RE.test(ref)) {
+    throw Object.assign(new Error('Invalid stash ref'), { status: 400 });
   }
 }
 
@@ -1269,6 +1277,167 @@ export function createGitClient(runner = defaultGitRunner) {
     };
   }
 
+  /**
+   * Detect an in-progress merge, rebase, cherry-pick, or revert operation in `.git`.
+   */
+  async function getRepoOperationState(repoPath) {
+    const rawGitDir = await runGitOrNull(repoPath, ['rev-parse', '--git-dir']);
+    if (!rawGitDir) return null;
+    const gitDir = isAbsolute(rawGitDir) ? rawGitDir : resolve(repoPath, rawGitDir);
+    if (existsSync(join(gitDir, 'MERGE_HEAD'))) return 'merge';
+    if (existsSync(join(gitDir, 'rebase-merge')) || existsSync(join(gitDir, 'rebase-apply'))) {
+      return 'rebase';
+    }
+    if (existsSync(join(gitDir, 'CHERRY_PICK_HEAD'))) return 'cherry-pick';
+    if (existsSync(join(gitDir, 'REVERT_HEAD'))) return 'revert';
+    return null;
+  }
+
+  /**
+   * List saved Git stashes with parsed branch names and clean messages.
+   */
+  async function listStashes(repoPath) {
+    let raw = '';
+    try {
+      raw = await runGitRaw(repoPath, [
+        'stash',
+        'list',
+        '--format=%x1e%gd%x1f%H%x1f%h%x1f%aI%x1f%gs',
+      ]);
+    } catch {
+      return [];
+    }
+    if (!raw?.trim()) return [];
+    const stashes = [];
+    for (const record of raw.split('\x1e').filter(Boolean)) {
+      const cleanRecord = record.replace(/[\r\n]+$/, '');
+      if (!cleanRecord) continue;
+      const parts = cleanRecord.split('\x1f');
+      if (parts.length < 5) continue;
+      const [ref = '', sha = '', shortSha = '', createdAt = '', ...subjParts] = parts;
+      const rawSubject = subjParts.join('\x1f').trim();
+      const idxMatch = ref.match(/^stash@\{(\d+)\}$/);
+      const index = idxMatch ? Number(idxMatch[1]) : stashes.length;
+      const subjectMatch = rawSubject.match(/^(?:WIP on|On) ([^:]+):\s*(.*)$/);
+      const branch = subjectMatch ? subjectMatch[1].trim() : null;
+      const message = subjectMatch ? subjectMatch[2].trim() || rawSubject : rawSubject;
+      stashes.push({
+        ref,
+        index,
+        sha,
+        shortSha,
+        createdAt,
+        branch,
+        message,
+      });
+    }
+    return stashes;
+  }
+
+  /**
+   * Show changed files and numstat counts inside a single stash entry.
+   */
+  async function getStashDetail(repoPath, stashRef) {
+    validateStashRef(stashRef);
+    let numstatRaw = '';
+    try {
+      numstatRaw = await runGitRaw(repoPath, [
+        'stash',
+        'show',
+        '--include-untracked',
+        '--numstat',
+        '-z',
+        stashRef,
+      ]);
+    } catch (err) {
+      const msg = `${err?.stderr || ''} ${err?.message || ''}`;
+      if (NOT_FOUND_ERR_RE.test(msg) || /is not a valid reference/i.test(msg)) {
+        throw Object.assign(new Error(`Stash not found: ${stashRef}`), { status: 404 });
+      }
+      numstatRaw = await runGitRaw(repoPath, ['stash', 'show', '--numstat', '-z', stashRef]).catch(
+        (fallbackErr) => {
+          const fbMsg = `${fallbackErr?.stderr || ''} ${fallbackErr?.message || ''}`;
+          if (NOT_FOUND_ERR_RE.test(fbMsg) || /is not a valid reference/i.test(fbMsg)) {
+            throw Object.assign(new Error(`Stash not found: ${stashRef}`), { status: 404 });
+          }
+          throw fallbackErr;
+        },
+      );
+    }
+    const files = parseNumstatEntries(numstatRaw).map((entry) => ({
+      path: entry.oldPath ? `${entry.oldPath} => ${entry.path}` : entry.path,
+      additions: entry.additions,
+      deletions: entry.deletions,
+    }));
+    return { ref: stashRef, files };
+  }
+
+  /**
+   * Save current working tree changes into a new stash entry.
+   */
+  async function createStash(repoPath, { message = '', includeUntracked = true } = {}) {
+    const cleanMessage = String(message ?? '')
+      .replace(/[\r\n\0]+/g, ' ')
+      .trim()
+      .slice(0, 200);
+    const args = ['stash', 'push'];
+    if (includeUntracked) args.push('-u');
+    if (cleanMessage) args.push('-m', cleanMessage);
+    const stdout = await runGitRaw(repoPath, args);
+    if (/No local changes to save/i.test(stdout)) {
+      return { created: false, reason: 'nothing_to_stash' };
+    }
+    return { created: true };
+  }
+
+  /**
+   * Apply or pop a saved stash, returning conflict metadata cleanly instead of throwing 500.
+   */
+  async function applyStash(repoPath, stashRef, { pop = false } = {}) {
+    validateStashRef(stashRef);
+    const action = pop ? 'pop' : 'apply';
+    try {
+      await runGitRaw(repoPath, ['stash', action, stashRef]);
+      return { ok: true, conflict: false, dropped: Boolean(pop), conflictFiles: [] };
+    } catch (err) {
+      const combined = `${err?.stdout || ''}\n${err?.stderr || ''}\n${err?.message || ''}`;
+      if (STASH_CONFLICT_ERR_RE.test(combined)) {
+        const status = await getWorkingTreeStatus(repoPath);
+        const conflictFiles = (status.files || [])
+          .filter((f) => f.status === 'U')
+          .map((f) => f.path);
+        return {
+          ok: true,
+          conflict: true,
+          dropped: false,
+          conflictFiles,
+          message: '스태시 적용 중 충돌이 발생했습니다. 스태시 항목은 보존되었습니다.',
+        };
+      }
+      if (NOT_FOUND_ERR_RE.test(combined) || /is not a valid reference/i.test(combined)) {
+        throw Object.assign(new Error(`Stash not found: ${stashRef}`), { status: 404 });
+      }
+      throw err;
+    }
+  }
+
+  /**
+   * Delete a saved stash entry.
+   */
+  async function dropStash(repoPath, stashRef) {
+    validateStashRef(stashRef);
+    try {
+      await runGitRaw(repoPath, ['stash', 'drop', stashRef]);
+      return { ok: true, ref: stashRef };
+    } catch (err) {
+      const msg = `${err?.stderr || ''} ${err?.message || ''}`;
+      if (NOT_FOUND_ERR_RE.test(msg) || /is not a valid reference/i.test(msg)) {
+        throw Object.assign(new Error(`Stash not found: ${stashRef}`), { status: 404 });
+      }
+      throw err;
+    }
+  }
+
   return {
     resolveGitRepo,
     discoverSubRepos,
@@ -1281,6 +1450,12 @@ export function createGitClient(runner = defaultGitRunner) {
     compareFiles,
     getBranchChanges,
     getDiffBundle,
+    getRepoOperationState,
+    listStashes,
+    getStashDetail,
+    createStash,
+    applyStash,
+    dropStash,
   };
 }
 

@@ -5,6 +5,7 @@ import { GitGraphTab } from '@/components/GitGraphTab';
 import { HeaderBar } from '@/components/HeaderBar';
 import { IssuesTab } from '@/components/IssuesTab';
 import { CloseIssueModal, IssueModal } from '@/components/Modals';
+import { StashDialog } from '@/components/StashDialog';
 import { Tabs, TabsContent, TabsList, TabsTrigger } from '@/components/ui/tabs';
 import { useFileTree } from '@/hooks/useFileTree';
 import { GIT_GRAPH_PAGE_SIZE, useGitGraph } from '@/hooks/useGitGraph';
@@ -25,6 +26,7 @@ import type {
   GitGraphCommit,
   GitHubIssue,
   GitInfo,
+  GitStashListResponse,
   SyncResponse,
   WorkspaceSummary,
   WorkspacesListResponse,
@@ -72,6 +74,8 @@ export function App() {
     open: boolean;
     issueNumber: number | null;
   }>({ open: false, issueNumber: null });
+  const [stashDialogOpen, setStashDialogOpen] = useState(false);
+  const [stashCount, setStashCount] = useState(0);
 
   const toastTimerRef = useRef<number | null>(null);
   const panelConversationIdRef = useRef(panelConversationId);
@@ -119,6 +123,26 @@ export function App() {
     const targetGit = effectiveGitRef.current;
     return Boolean(activeGitTargetPathRef.current && targetGit?.isGitRepo && targetGit?.remoteSlug);
   }, [activeGitTargetPathRef, effectiveGitRef]);
+
+  const stashCountReqSeqRef = useRef(0);
+  const refreshStashCount = useCallback(
+    async (gitTarget: string | null) => {
+      const seq = ++stashCountReqSeqRef.current;
+      if (!gitTarget || !effectiveGitRef.current?.isGitRepo) {
+        setStashCount(0);
+        return;
+      }
+      try {
+        const qs = new URLSearchParams({ repoPath: gitTarget });
+        const data = await apiFetch<GitStashListResponse>(`/api/git/stashes?${qs.toString()}`);
+        if (seq !== stashCountReqSeqRef.current) return;
+        setStashCount(Array.isArray(data.stashes) ? data.stashes.length : 0);
+      } catch {
+        // Ignore transient stash count fetch errors
+      }
+    },
+    [effectiveGitRef],
+  );
 
   /**
    * The one place that decides what a repo change means for each tab: refresh the data of
@@ -193,7 +217,9 @@ export function App() {
       if (!targetGit?.isGitRepo || !gitTarget) {
         issues.markUnavailable('not_git_repo');
         graph.markNotGitRepo();
+        setStashCount(0);
       } else {
+        tasks.push(refreshStashCount(gitTarget));
         if (!targetGit.remoteSlug) {
           issues.markUnavailable('no_github_remote');
         } else {
@@ -230,6 +256,7 @@ export function App() {
       issues.markUnavailable,
       issues.refreshLinks,
       issues.refreshList,
+      refreshStashCount,
       refreshWorkspaces,
       repoPathRef,
       target.openWorkspace,
@@ -395,6 +422,9 @@ export function App() {
             },
             nextGitTarget,
           );
+          if (refsMoved && nextGitTarget) {
+            void refreshStashCount(nextGitTarget);
+          }
         }
         if (data.changed?.issues) {
           hadChange = true;
@@ -425,6 +455,7 @@ export function App() {
     effectiveGitRef,
     invalidateRepoData,
     issues.invalidateList,
+    refreshStashCount,
     repoPathRef,
     target.applyGitUpdate,
     targetHasIssues,
@@ -737,6 +768,7 @@ export function App() {
     if (activeTabRef.current === 'git-graph') {
       void graph.refresh(nextSubRepoPath, { limit: GIT_GRAPH_PAGE_SIZE });
     }
+    void refreshStashCount(nextSubRepoPath);
   };
 
   const refreshAll = async () => {
@@ -750,6 +782,9 @@ export function App() {
         files.refresh(repoPath),
         runUnifiedSync(),
       ];
+      if (gitTarget && effectiveGitRef.current?.isGitRepo) {
+        tasks.push(refreshStashCount(gitTarget));
+      }
       if (tab === 'issues' && gitTarget && targetHasIssues()) {
         tasks.push(issues.refreshList(gitTarget, { force: true }));
         tasks.push(issues.refreshLinks(gitTarget, { force: true }));
@@ -928,6 +963,9 @@ export function App() {
             loading={files.loading}
             includeIgnored={files.includeIgnored}
             isActive={activeTab === 'files'}
+            stashCount={stashCount}
+            gitBranch={effectiveGit?.branch ?? null}
+            onOpenStashDialog={() => setStashDialogOpen(true)}
             onToggleIncludeIgnored={() => files.toggleIncludeIgnored(repoPath)}
             onRefreshTree={() => void files.refresh(repoPath)}
             onNotify={showToast}
@@ -1023,6 +1061,8 @@ export function App() {
               loading={graph.loading}
               graphFilter={graph.filter}
               canJumpToIssue={canJumpToIssue}
+              stashCount={stashCount}
+              onOpenStashDialog={() => setStashDialogOpen(true)}
               onScopeChange={(nextScope) => graph.changeScope(activeGitTargetPath, nextScope)}
               onLoadMore={() => graph.loadMore(activeGitTargetPath)}
               onClearFilter={() =>
@@ -1131,6 +1171,28 @@ export function App() {
             { rethrow: true },
           );
         }}
+      />
+
+      <StashDialog
+        open={stashDialogOpen}
+        onOpenChange={setStashDialogOpen}
+        repoPath={activeGitTargetPath}
+        subRepos={subRepos}
+        selectedSubRepoPath={activeSubRepo?.repoPath ?? null}
+        onSelectSubRepo={handleSelectSubRepo}
+        onMutated={(info) => {
+          if (typeof info?.count === 'number') setStashCount(info.count);
+          else void refreshStashCount(activeGitTargetPathRef.current);
+          void target.refreshState(repoPathRef.current);
+          void files.refresh(repoPathRef.current);
+          if (activeGitTargetPathRef.current) {
+            graph.invalidate(activeGitTargetPathRef.current);
+          }
+          if (info?.conflict) {
+            setActiveTab('files');
+          }
+        }}
+        onNotify={showToast}
       />
     </div>
   );

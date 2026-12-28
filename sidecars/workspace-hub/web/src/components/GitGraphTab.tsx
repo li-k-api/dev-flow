@@ -1,4 +1,5 @@
 import {
+  Archive,
   ArrowUpRight,
   FileCode2,
   GitBranch,
@@ -49,6 +50,8 @@ interface GitGraphTabProps {
   loading: boolean;
   graphFilter: GitGraphFilter | null;
   canJumpToIssue: boolean;
+  stashCount?: number;
+  onOpenStashDialog?: () => void;
   onScopeChange: (next: 'all' | 'head') => void;
   onLoadMore: () => void;
   onClearFilter: () => void;
@@ -158,6 +161,8 @@ export function GitGraphTab({
   loading,
   graphFilter,
   canJumpToIssue,
+  stashCount = 0,
+  onOpenStashDialog,
   onScopeChange,
   onLoadMore,
   onClearFilter,
@@ -415,11 +420,31 @@ export function GitGraphTab({
                 })}
               </div>
 
-              {dirtyCount > 0 ? (
-                <span className="tabular inline-flex items-center gap-1 rounded border border-[color-mix(in_srgb,var(--ui-warn)_35%,transparent)] bg-[color-mix(in_srgb,var(--ui-warn)_10%,transparent)] px-2 py-0.5 text-[11px] font-medium text-[var(--ui-warn)]">
-                  미커밋 변경 {dirtyCount}개
-                </span>
-              ) : null}
+              <div className="flex items-center gap-1.5">
+                {dirtyCount > 0 ? (
+                  <span className="tabular inline-flex items-center gap-1 rounded border border-[color-mix(in_srgb,var(--ui-warn)_35%,transparent)] bg-[color-mix(in_srgb,var(--ui-warn)_10%,transparent)] px-2 py-0.5 text-[11px] font-medium text-[var(--ui-warn)]">
+                    미커밋 변경 {dirtyCount}개
+                  </span>
+                ) : null}
+                {onOpenStashDialog ? (
+                  <Button
+                    type="button"
+                    variant={stashCount > 0 ? 'secondary' : 'ghost'}
+                    size="sm"
+                    onClick={onOpenStashDialog}
+                    title="Git 스태시(Stash) 목록 관리"
+                    className="h-6 px-2 text-[11px]"
+                  >
+                    <Archive className="h-3 w-3" />
+                    스태시
+                    {stashCount > 0 ? (
+                      <span className="font-mono-code tabular text-[10.5px] text-[var(--ui-primary)]">
+                        {stashCount}
+                      </span>
+                    ) : null}
+                  </Button>
+                ) : null}
+              </div>
             </div>
           )}
 

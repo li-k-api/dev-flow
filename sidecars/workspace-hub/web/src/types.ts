@@ -302,10 +302,45 @@ export interface FileCreateResponse {
   type: 'file' | 'dir';
 }
 
+export type GitOperationKind = 'merge' | 'rebase' | 'cherry-pick' | 'revert';
+
+export interface GitStashEntry {
+  ref: string;
+  index: number;
+  sha: string;
+  shortSha: string;
+  createdAt: string;
+  branch: string | null;
+  message: string;
+}
+
+export interface GitStashListResponse {
+  available: boolean;
+  repoPath: string | null;
+  branch: string | null;
+  dirtyCount: number;
+  stashes: GitStashEntry[];
+}
+
+export interface GitStashDetailResponse {
+  ref: string;
+  files: GitCommitFileChange[];
+}
+
+export interface GitStashApplyResponse {
+  ok: boolean;
+  conflict: boolean;
+  dropped: boolean;
+  conflictFiles: string[];
+  message?: string;
+  stashes: GitStashEntry[];
+}
+
 export interface FileTreeResponse {
   isGitRepo: boolean;
   isMultiRepo?: boolean;
   subRepos?: SubRepoInfo[];
+  gitOperation?: GitOperationKind | null;
   rootPath: string;
   totalFiles: number;
   changedFiles: ChangedFileSummary[];

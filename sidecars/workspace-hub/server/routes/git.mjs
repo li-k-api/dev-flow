@@ -1,8 +1,16 @@
-import { sendJson } from '../http.mjs';
+import { readBodyJson, sendJson } from '../http.mjs';
 import { normalizeRelPath } from '../workspace-files.mjs';
 
+const STASH_REF_RE = /^stash@\{\d+\}$/;
+
 export function registerGitRoutes(router, ctx) {
-  const { git, resolveRepoContext, resolveWorkspaceRoot } = ctx;
+  const { git, resolveRepoContext, resolveWorkspaceRoot, invalidateGitContextCache, syncState } =
+    ctx;
+
+  function bumpAfterStashMutation(repoPath) {
+    invalidateGitContextCache?.({ refsChanged: true });
+    syncState?.bumpGit(repoPath, { refsChanged: true, workingTreeChanged: true });
+  }
 
   // Git Graph API
   // Files the current branch changes since it left its base branch, committed or not.
@@ -230,5 +238,136 @@ export function registerGitRoutes(router, ctx) {
       maxTotalBytes,
     });
     sendJson(res, 200, bundle);
+  });
+
+  // Git Stash management routes
+  router.add('GET', '/api/git/stashes', async ({ res, url }) => {
+    const { git: gitInfo } = await resolveRepoContext(url.searchParams.get('repoPath'), {
+      includeMerge: false,
+    });
+    if (!gitInfo.isGitRepo || !gitInfo.repoPath) {
+      sendJson(res, 200, {
+        available: false,
+        repoPath: gitInfo.repoPath ?? null,
+        branch: null,
+        dirtyCount: 0,
+        stashes: [],
+      });
+      return;
+    }
+    const stashes =
+      typeof git.listStashes === 'function' ? await git.listStashes(gitInfo.repoPath) : [];
+    sendJson(res, 200, {
+      available: true,
+      repoPath: gitInfo.repoPath,
+      branch: gitInfo.branch ?? null,
+      dirtyCount: gitInfo.dirtyCount ?? 0,
+      stashes,
+    });
+  });
+
+  router.add('GET', '/api/git/stash-detail', async ({ res, url }) => {
+    const ref = url.searchParams.get('ref')?.trim() || '';
+    if (!STASH_REF_RE.test(ref)) {
+      sendJson(res, 400, { error: 'Invalid stash ref' });
+      return;
+    }
+    const { git: gitInfo } = await resolveRepoContext(url.searchParams.get('repoPath'), {
+      includeStatus: false,
+      includeMerge: false,
+    });
+    if (!gitInfo.isGitRepo || !gitInfo.repoPath) {
+      sendJson(res, 400, { error: 'Not a git repository' });
+      return;
+    }
+    const detail =
+      typeof git.getStashDetail === 'function'
+        ? await git.getStashDetail(gitInfo.repoPath, ref)
+        : { ref, files: [] };
+    sendJson(res, 200, detail);
+  });
+
+  router.add('POST', '/api/git/stashes', async ({ req, res }) => {
+    const body = await readBodyJson(req);
+    const { git: gitInfo } = await resolveRepoContext(body.repoPath, {
+      includeStatus: false,
+      includeMerge: false,
+    });
+    if (!gitInfo.isGitRepo || !gitInfo.repoPath) {
+      sendJson(res, 400, { error: 'Not a git repository' });
+      return;
+    }
+    const createRes =
+      typeof git.createStash === 'function'
+        ? await git.createStash(gitInfo.repoPath, {
+            message: typeof body.message === 'string' ? body.message : '',
+            includeUntracked: body.includeUntracked !== false,
+          })
+        : { created: false };
+    bumpAfterStashMutation(gitInfo.repoPath);
+    const stashes =
+      typeof git.listStashes === 'function' ? await git.listStashes(gitInfo.repoPath) : [];
+    sendJson(res, 200, { ok: true, ...createRes, stashes });
+  });
+
+  router.add('POST', '/api/git/stashes/apply', async ({ req, res }) => {
+    const body = await readBodyJson(req);
+    const ref = typeof body.ref === 'string' ? body.ref.trim() : '';
+    if (!STASH_REF_RE.test(ref)) {
+      sendJson(res, 400, { error: 'Invalid stash ref' });
+      return;
+    }
+    const { git: gitInfo } = await resolveRepoContext(body.repoPath, {
+      includeStatus: false,
+      includeMerge: false,
+    });
+    if (!gitInfo.isGitRepo || !gitInfo.repoPath) {
+      sendJson(res, 400, { error: 'Not a git repository' });
+      return;
+    }
+    const applyRes =
+      typeof git.applyStash === 'function'
+        ? await git.applyStash(gitInfo.repoPath, ref, { pop: Boolean(body.pop) })
+        : { ok: true, conflict: false, dropped: false, conflictFiles: [] };
+    bumpAfterStashMutation(gitInfo.repoPath);
+    const stashes =
+      typeof git.listStashes === 'function' ? await git.listStashes(gitInfo.repoPath) : [];
+    sendJson(res, 200, { ...applyRes, stashes });
+  });
+
+  router.add('DELETE', '/api/git/stashes', async ({ req, res, url }) => {
+    let body = {};
+    try {
+      body = await readBodyJson(req);
+    } catch {
+      body = {};
+    }
+    const ref =
+      (typeof body?.ref === 'string' && body.ref.trim()) ||
+      url.searchParams.get('ref')?.trim() ||
+      '';
+    if (!STASH_REF_RE.test(ref)) {
+      sendJson(res, 400, { error: 'Invalid stash ref' });
+      return;
+    }
+    const rawRepoPath =
+      (typeof body?.repoPath === 'string' && body.repoPath.trim()) ||
+      url.searchParams.get('repoPath')?.trim() ||
+      '';
+    const { git: gitInfo } = await resolveRepoContext(rawRepoPath || null, {
+      includeStatus: false,
+      includeMerge: false,
+    });
+    if (!gitInfo.isGitRepo || !gitInfo.repoPath) {
+      sendJson(res, 400, { error: 'Not a git repository' });
+      return;
+    }
+    if (typeof git.dropStash === 'function') {
+      await git.dropStash(gitInfo.repoPath, ref);
+    }
+    bumpAfterStashMutation(gitInfo.repoPath);
+    const stashes =
+      typeof git.listStashes === 'function' ? await git.listStashes(gitInfo.repoPath) : [];
+    sendJson(res, 200, { ok: true, stashes });
   });
 }

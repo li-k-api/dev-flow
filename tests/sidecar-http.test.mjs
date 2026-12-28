@@ -3162,4 +3162,167 @@ describe('sidecar HTTP + SSE server', () => {
       rmSync(mrRoot, { recursive: true, force: true });
     }
   });
+
+  it('serves stash CRUD endpoints, validates stash refs, and exposes gitOperation on conflict', async () => {
+    const stDataDir = mkdtempSync(join(tmpdir(), 'sidecar-stash-data-'));
+    const stRepoDir = realpathSync(mkdtempSync(join(tmpdir(), 'sidecar-stash-repo-')));
+    writeFileSync(join(stRepoDir, 'conflict.txt'), '<<<<<<<\n');
+    const stashes = [
+      {
+        ref: 'stash@{0}',
+        index: 0,
+        sha: 'abc1234567',
+        shortSha: 'abc1234',
+        createdAt: '2026-12-28T10:00:00Z',
+        branch: 'dev',
+        message: 'wip',
+      },
+    ];
+    const stServer = createSidecarServer({
+      port: 0,
+      token,
+      dataDir: stDataDir,
+      watchGit: false,
+      watchAgentEvents: false,
+      git: {
+        resolveGitRepo: async () => ({
+          isGitRepo: true,
+          repoPath: stRepoDir,
+          branch: 'dev',
+          dirtyCount: 1,
+        }),
+        getWorkingTreeStatus: async () => ({
+          files: [{ path: 'conflict.txt', status: 'U', staged: true, unstaged: true }],
+        }),
+        getRepoOperationState: async () => 'merge',
+        listStashes: async () => [...stashes],
+        getStashDetail: async (_r, ref) => ({
+          ref,
+          files: [{ path: 'conflict.txt', additions: 1, deletions: 0 }],
+        }),
+        createStash: async (_r, opts) => {
+          stashes.unshift({
+            ref: 'stash@{0}',
+            index: 0,
+            sha: 'def1234567',
+            shortSha: 'def1234',
+            createdAt: '2026-12-28T11:00:00Z',
+            branch: 'dev',
+            message: opts.message || 'saved',
+          });
+          return { created: true };
+        },
+        applyStash: async (_r, _ref, opts) => ({
+          ok: true,
+          conflict: Boolean(opts.pop),
+          dropped: false,
+          conflictFiles: opts.pop ? ['conflict.txt'] : [],
+        }),
+        dropStash: async () => {
+          stashes.shift();
+          return { ok: true };
+        },
+      },
+    });
+    const stPort = (await stServer.start()).port;
+    const stBase = `http://127.0.0.1:${stPort}`;
+    const headers = { 'X-Sidecar-Token': token, 'Content-Type': 'application/json' };
+
+    try {
+      // Conflict tree includes gitOperation
+      const treeJson = await (
+        await fetch(`${stBase}/api/files/tree?repoPath=${encodeURIComponent(stRepoDir)}`, {
+          headers,
+        })
+      ).json();
+      assert.equal(treeJson.gitOperation, 'merge');
+
+      // List + detail
+      const listJson = await (
+        await fetch(`${stBase}/api/git/stashes?repoPath=${encodeURIComponent(stRepoDir)}`, {
+          headers,
+        })
+      ).json();
+      assert.equal(listJson.available, true);
+      assert.equal(listJson.stashes.length, 1);
+
+      const detailJson = await (
+        await fetch(
+          `${stBase}/api/git/stash-detail?repoPath=${encodeURIComponent(stRepoDir)}&ref=${encodeURIComponent('stash@{0}')}`,
+          { headers },
+        )
+      ).json();
+      assert.equal(detailJson.files.length, 1);
+
+      // Invalid ref returns 400
+      assert.equal(
+        (
+          await fetch(
+            `${stBase}/api/git/stash-detail?repoPath=${encodeURIComponent(stRepoDir)}&ref=bad`,
+            { headers },
+          )
+        ).status,
+        400,
+      );
+      assert.equal(
+        (
+          await fetch(`${stBase}/api/git/stashes/apply`, {
+            method: 'POST',
+            headers,
+            body: JSON.stringify({ repoPath: stRepoDir, ref: 'HEAD', pop: false }),
+          })
+        ).status,
+        400,
+      );
+      assert.equal(
+        (
+          await fetch(`${stBase}/api/git/stashes`, {
+            method: 'DELETE',
+            headers,
+            body: JSON.stringify({ repoPath: stRepoDir, ref: '../bad' }),
+          })
+        ).status,
+        400,
+      );
+
+      // Create, apply (conflict), drop
+      const createJson = await (
+        await fetch(`${stBase}/api/git/stashes`, {
+          method: 'POST',
+          headers,
+          body: JSON.stringify({
+            repoPath: stRepoDir,
+            message: 'new stash',
+            includeUntracked: true,
+          }),
+        })
+      ).json();
+      assert.equal(createJson.created, true);
+      assert.equal(createJson.stashes.length, 2);
+
+      const applyJson = await (
+        await fetch(`${stBase}/api/git/stashes/apply`, {
+          method: 'POST',
+          headers,
+          body: JSON.stringify({ repoPath: stRepoDir, ref: 'stash@{0}', pop: true }),
+        })
+      ).json();
+      assert.equal(applyJson.conflict, true);
+      assert.deepEqual(applyJson.conflictFiles, ['conflict.txt']);
+
+      const dropJson = await (
+        await fetch(`${stBase}/api/git/stashes`, {
+          method: 'DELETE',
+          headers,
+          body: JSON.stringify({ repoPath: stRepoDir, ref: 'stash@{0}' }),
+        })
+      ).json();
+      assert.equal(dropJson.ok, true);
+      assert.equal(dropJson.stashes.length, 1);
+    } finally {
+      await stServer.stop();
+      rmSync(stDataDir, { recursive: true, force: true });
+      rmSync(stRepoDir, { recursive: true, force: true });
+    }
+  });
 });
