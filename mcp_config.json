@@ -1,0 +1,14 @@
+{
+  "mcpServers": {
+    "devflow": {
+      "command": "node",
+      "args": [
+        "${PLUGIN_ROOT}/mcp-server/src/server.mjs",
+        "--plugin-root",
+        "${PLUGIN_ROOT}",
+        "--data-dir",
+        "${PLUGIN_DATA}"
+      ]
+    }
+  }
+}

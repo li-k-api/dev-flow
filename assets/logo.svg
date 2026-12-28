@@ -1,0 +1,21 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 128 128" fill="none">
+  <title>Dev Flow</title>
+  <defs>
+    <linearGradient id="navyBg" x1="12" y1="10" x2="116" y2="118" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#0B162C"/>
+      <stop offset="52%" stop-color="#162C54"/>
+      <stop offset="100%" stop-color="#1E3A6E"/>
+    </linearGradient>
+    <linearGradient id="flowAccent" x1="46" y1="84" x2="88" y2="38" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#93C5FD"/>
+      <stop offset="100%" stop-color="#E0F2FE"/>
+    </linearGradient>
+  </defs>
+  <rect x="8" y="8" width="112" height="112" rx="26" fill="url(#navyBg)" stroke="#93C5FD" stroke-opacity="0.24" stroke-width="1.5"/>
+  <path d="M44 38V90" stroke="#FFFFFF" stroke-width="9" stroke-linecap="round"/>
+  <path d="M44 82C44 62 84 64 84 42" stroke="url(#flowAccent)" stroke-width="9" stroke-linecap="round"/>
+  <circle cx="44" cy="38" r="9.5" fill="#FFFFFF"/>
+  <circle cx="44" cy="90" r="9.5" fill="#FFFFFF"/>
+  <circle cx="84" cy="42" r="10.5" fill="#93C5FD" fill-opacity="0.28"/>
+  <circle cx="84" cy="42" r="7" fill="#E0F2FE"/>
+</svg>

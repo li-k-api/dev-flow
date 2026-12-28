@@ -1,0 +1,15 @@
+{
+  "name": "dev-flow",
+  "displayName": "Dev Flow",
+  "version": "1.0.0",
+  "description": "Explore workspace files with Git change highlights, preview HTML pages with an interactive component picker, manage GitHub issues, and inspect the Git commit graph in the auxiliary pane.",
+  "logo": "assets/logo.svg",
+  "suggestedPrompts": [
+    "현재 작업 트리의 변경된 파일들을 검토하고 개선 포인트를 알려줘",
+    "열려 있는 활성 GitHub 이슈를 기준으로 구현 계획을 세워줘",
+    "최근 Git 커밋 그래프 흐름을 보고 변경 내역을 요약해줘"
+  ],
+  "author": {
+    "name": "kapi"
+  }
+}

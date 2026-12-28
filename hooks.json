@@ -1,0 +1,37 @@
+{
+  "devflow-session-tracker": {
+    "SessionStart": [
+      {
+        "type": "command",
+        "command": "node ./scripts/track-session.mjs",
+        "timeout": 5
+      }
+    ],
+    "PreInvocation": [
+      {
+        "type": "command",
+        "command": "node ./scripts/track-session.mjs",
+        "timeout": 5
+      }
+    ],
+    "Stop": [
+      {
+        "type": "command",
+        "command": "node ./scripts/track-session.mjs",
+        "timeout": 5
+      }
+    ],
+    "PostToolUse": [
+      {
+        "matcher": "run_command|call_mcp_tool|(.*[_/])?(write_files?|edit_file|multi_edit|write_to_file|replace_file_content|multi_replace_file_content|create_file|create_directory|delete_file|move_file|rename_file|apply_patch)|.*(github|issue|pull).*",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "node ./scripts/agent-event.mjs",
+            "timeout": 5
+          }
+        ]
+      }
+    ]
+  }
+}

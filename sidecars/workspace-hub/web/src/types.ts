@@ -1,0 +1,386 @@
+export interface SubRepoInfo {
+  name: string;
+  relPath: string;
+  repoPath: string;
+  branch?: string | null;
+  headSha?: string | null;
+  shortSha?: string | null;
+  isMerge?: boolean;
+  dirtyCount?: number;
+  remoteUrl?: string | null;
+  remoteSlug?: string | null;
+}
+
+export interface FileTreeNodeGitRepo {
+  relPath: string;
+  branch?: string | null;
+  dirtyCount?: number;
+  remoteSlug?: string | null;
+}
+
+export interface GitInfo {
+  isGitRepo: boolean;
+  isMultiRepo?: boolean;
+  subRepos?: SubRepoInfo[];
+  repoPath: string | null;
+  branch?: string | null;
+  headSha?: string | null;
+  shortSha?: string | null;
+  isMerge?: boolean;
+  dirtyCount?: number;
+  remoteUrl?: string | null;
+  remoteSlug?: string | null;
+}
+
+export interface GitHubLabel {
+  name: string;
+  color?: string;
+  description?: string;
+}
+
+export interface GitHubComment {
+  author?: { login?: string };
+  createdAt?: string;
+  body?: string;
+}
+
+export interface GitHubIssue {
+  number: number;
+  title: string;
+  state: 'OPEN' | 'CLOSED' | string;
+  stateReason?: string | null;
+  labels?: GitHubLabel[];
+  updatedAt?: string;
+  closedAt?: string | null;
+  url?: string;
+  body?: string;
+  comments?: GitHubComment[];
+}
+
+export interface GitRef {
+  type: 'head' | 'branch' | 'remote' | 'tag';
+  name: string;
+  isHead?: boolean;
+}
+
+export interface GitGraphCommit {
+  sha: string;
+  shortSha: string;
+  parents: string[];
+  refs: GitRef[];
+  authorName: string;
+  authorEmail: string;
+  authoredAt: string;
+  subject: string;
+}
+
+export interface GitGraphResponse {
+  available: boolean;
+  reason?: string;
+  branch?: string | null;
+  headSha?: string | null;
+  dirtyCount?: number;
+  commits: GitGraphCommit[];
+  hasMore: boolean;
+}
+
+export interface GitCommitFileChange {
+  path: string;
+  additions: number | null;
+  deletions: number | null;
+}
+
+export interface GitCommitDetail extends GitGraphCommit {
+  body: string;
+  files: GitCommitFileChange[];
+}
+
+export type IssueViewMode = 'releases' | 'open' | 'all';
+
+export interface ReleaseTagInfo {
+  name: string;
+  sha: string;
+  date: string;
+  message: string;
+  prevTag: string | null;
+  commitCount: number;
+}
+
+export interface IssueGitLink {
+  commitShas: string[];
+  tags: string[];
+  releaseTag: string | null;
+  hasUnreleasedCommits: boolean;
+}
+
+export interface IndexedCommit extends GitGraphCommit {
+  tag: string | null;
+  issueNumbers: number[];
+}
+
+export interface IssueGitLinksResponse {
+  available: boolean;
+  branch?: string | null;
+  branchIssueNumber?: number | null;
+  tags: ReleaseTagInfo[];
+  unreleasedCommitCount: number;
+  issues: Record<string, IssueGitLink>;
+  commitsBySha: Record<string, IndexedCommit>;
+  cached?: boolean;
+}
+
+export type GitGraphFilter =
+  | {
+      kind: 'issue';
+      issueNumber: number;
+      issueTitle?: string;
+      commits: GitGraphCommit[];
+      focusSha?: string;
+    }
+  | {
+      kind: 'tag';
+      tagName: string;
+      prevTag?: string | null;
+      isUnreleased?: boolean;
+      commits: GitGraphCommit[];
+      loading?: boolean;
+    };
+
+export type FileGitStatus = 'M' | 'A' | 'D' | 'R' | 'U' | '?';
+
+export interface FileTreeNode {
+  name: string;
+  path: string;
+  type: 'dir' | 'file';
+  ext?: string;
+  size?: number;
+  status?: FileGitStatus | null;
+  staged?: boolean;
+  unstaged?: boolean;
+  additions?: number | null;
+  deletions?: number | null;
+  changedCount?: number;
+  children?: FileTreeNode[];
+  childrenLoaded?: boolean;
+  truncated?: boolean;
+  gitRepo?: FileTreeNodeGitRepo | null;
+}
+
+export interface ChangedFileSummary {
+  path: string;
+  oldPath?: string | null;
+  status: FileGitStatus;
+  staged: boolean;
+  unstaged: boolean;
+  additions: number | null;
+  deletions: number | null;
+  subRepo?: string | null;
+  /** Commit the diff is taken against (set in the "PR 전체" view: the branch's merge-base). */
+  diffBase?: string | null;
+}
+
+/** One repository's base for GET /api/git/branch-changes. */
+export interface BranchChangesBase {
+  subRepo: string | null;
+  baseRef: string | null;
+  mergeBase: string | null;
+  branch: string | null;
+  commitCount: number;
+  error?: 'no-base' | 'no-merge-base';
+}
+
+/** GET /api/git/branch-changes: what the current branch changes since it left its base branch. */
+export interface BranchChangesResponse {
+  files: ChangedFileSummary[];
+  bases: BranchChangesBase[];
+}
+
+/** POST /api/files/create */
+export interface FileCreateResponse {
+  ok: boolean;
+  path: string;
+  type: 'file' | 'dir';
+}
+
+export interface FileTreeResponse {
+  isGitRepo: boolean;
+  isMultiRepo?: boolean;
+  subRepos?: SubRepoInfo[];
+  rootPath: string;
+  totalFiles: number;
+  changedFiles: ChangedFileSummary[];
+  tree: FileTreeNode[];
+  truncated: boolean;
+}
+
+export interface FileTreeDirResponse {
+  isGitRepo: boolean;
+  isMultiRepo?: boolean;
+  rootPath: string;
+  dir: string;
+  entries: FileTreeNode[];
+  truncated: boolean;
+}
+
+export interface FileSearchResult {
+  name: string;
+  path: string;
+  type: 'dir' | 'file';
+  ext?: string;
+  status?: FileGitStatus | null;
+  staged?: boolean;
+  unstaged?: boolean;
+  additions?: number | null;
+  deletions?: number | null;
+  changedCount?: number;
+}
+
+export interface FileSearchResponse {
+  query: string;
+  results: FileSearchResult[];
+  truncated: boolean;
+}
+
+export type FilePreviewKind =
+  | 'html'
+  | 'svg'
+  | 'markdown'
+  | 'json'
+  | 'csv'
+  | 'env'
+  | 'image'
+  | 'pdf'
+  | 'none';
+
+export interface FileContentResponse {
+  path: string;
+  ext: string;
+  size: number;
+  isBinary: boolean;
+  isImage: boolean;
+  isHtml: boolean;
+  isSvg?: boolean;
+  previewKind?: FilePreviewKind;
+  deleted?: boolean;
+  tooLarge?: boolean;
+  lineCount: number;
+  content: string | null;
+  /** sha256 of the file bytes when read; sent back on save to detect outside changes. */
+  contentHash?: string;
+  /** Token-free preview URL for HTML files (scoped to the workspace by a key). */
+  previewUrl?: string | null;
+  /** Text file that can be saved back without changing its bytes (valid UTF-8, not under .git). */
+  editable?: boolean;
+  status: ChangedFileSummary | null;
+  diff: string;
+}
+
+/** GET /api/files/compare: one file diffed against another. */
+export interface FileCompareResponse {
+  left: string;
+  right: string;
+  /** Unified diff from left to right; '' when identical, binary or too large. */
+  diff: string;
+  identical: boolean;
+  isBinary: boolean;
+  tooLarge: boolean;
+}
+
+/** PUT /api/files/content */
+export interface FileSaveResponse {
+  ok: boolean;
+  path: string;
+  size: number;
+  contentHash: string;
+}
+
+export interface MemoNote {
+  id: string;
+  title: string;
+  content: string;
+  updatedAt: string;
+}
+
+export interface MemosState {
+  activeId: string;
+  notes: MemoNote[];
+}
+
+export type ActiveSessionSource =
+  | 'explicit'
+  | 'workspace-match'
+  | 'hook-latest'
+  | 'transcript-fallback';
+
+export interface ActiveSessionMeta {
+  conversationId: string;
+  primaryWorkspace: string | null;
+  workspacePaths: string[];
+  modelName: string | null;
+  lastPromptPreview: string;
+  updatedAt: string | null;
+  source: ActiveSessionSource;
+}
+
+/** GET /api/sync */
+export interface SyncResponse {
+  gitRev: number;
+  issuesRev: number;
+  changed: {
+    git: boolean;
+    issues: boolean;
+  };
+  gitChange: {
+    refsChanged?: boolean;
+    workingTreeChanged?: boolean;
+    changedSubRepoPath?: string | null;
+  } | null;
+  issuesInvalidated: {
+    issueNumber?: number | null;
+    remoteSlug?: string | null;
+  } | null;
+  git: GitInfo | null;
+  activeSession: ActiveSessionMeta | null;
+}
+
+export interface PickedElementAncestor {
+  tagName: string;
+  id: string | null;
+  startLine: number;
+  endLine: number;
+  selector: string;
+}
+
+export interface PickedHtmlComponent {
+  kind?: 'html' | 'svg';
+  filePath: string;
+  startLine: number;
+  endLine: number;
+  tagName: string;
+  id: string | null;
+  classes: string[];
+  selector: string;
+  textPreview: string;
+  attributes: Record<string, string>;
+  outerSnippet: string;
+  ancestors?: PickedElementAncestor[];
+}
+
+export interface WorkspaceSummary {
+  repoPath: string;
+  remoteSlug?: string | null;
+  updatedAt?: string;
+}
+
+export interface WorkspacesListResponse {
+  activeRepoPath: string | null;
+  workspaces: WorkspaceSummary[];
+}
+
+export interface DeleteWorkspaceResponse {
+  ok: boolean;
+  removedPath: string;
+  wasActive: boolean;
+  activeRepoPath: string | null;
+  workspaces: WorkspaceSummary[];
+}

@@ -1,0 +1,1006 @@
+import {
+  ChevronDown,
+  ChevronsDownUp,
+  Eye,
+  EyeOff,
+  FilePlus2,
+  FlaskConical,
+  FlaskConicalOff,
+  Folder,
+  FolderPlus,
+  GitCompare,
+  GitPullRequest,
+  Loader2,
+  RefreshCw,
+  Search,
+} from 'lucide-react';
+import {
+  type MouseEvent as ReactMouseEvent,
+  useCallback,
+  useEffect,
+  useMemo,
+  useRef,
+  useState,
+} from 'react';
+import { Button } from '@/components/ui/button';
+import { Input } from '@/components/ui/input';
+import { apiFetch, isMcpAppMode } from '@/lib/sidecar';
+import { useScrollMemory } from '@/lib/use-scroll-memory';
+import type {
+  BranchChangesResponse,
+  ChangedFileSummary,
+  FileCreateResponse,
+  FileSearchResponse,
+  FileSearchResult,
+  FileTreeResponse,
+} from '@/types';
+import {
+  isTestPath,
+  partitionSearchResults,
+  summarizeChangedFiles,
+} from '../../../../../src/file-changes.mjs';
+import { FileCompareView } from './file-explorer/FileCompareView';
+import {
+  type ContextMenuState,
+  type ContextMenuTarget,
+  FileContextMenu,
+} from './file-explorer/FileContextMenu';
+import { FileDetailView, type ViewMode } from './file-explorer/FileDetailView';
+import { ChangedFileRow, SearchResultRow } from './file-explorer/FileListRows';
+import { FileTreeNodes } from './file-explorer/FileTreeNodes';
+import {
+  NewEntryDialog,
+  type NewEntryKind,
+  type NewEntryRequest,
+} from './file-explorer/NewEntryDialog';
+import { useDirectoryTree } from './file-explorer/useDirectoryTree';
+import { useTreeSelection } from './file-explorer/useTreeSelection';
+import { getAncestorDirPaths, STATUS_SUMMARY_COLOR_CLASSES } from './file-explorer/utils';
+
+interface FileExplorerTabProps {
+  repoPath: string | null;
+  treeData: FileTreeResponse | null;
+  loading: boolean;
+  includeIgnored: boolean;
+  isActive?: boolean;
+  onToggleIncludeIgnored: () => void;
+  onRefreshTree: () => void;
+  onNotify: (msg: string, isError?: boolean) => void;
+}
+
+interface OpenFileState {
+  kind: 'file';
+  path: string;
+  initialViewMode?: ViewMode;
+  /** Diff against this commit instead of HEAD (opened from the "PR 전체" list). */
+  diffBase?: string | null;
+  /** Bumped on every open so reopening a file starts a fresh detail view. */
+  seq: number;
+}
+
+/** Two files from the tree, diffed against each other. */
+interface CompareState {
+  kind: 'compare';
+  left: string;
+  right: string;
+  seq: number;
+}
+
+/** Which changes "변경된 파일" lists: uncommitted work, or everything the branch's PR changes. */
+type ChangeScope = 'working' | 'pr';
+
+const CHANGE_SCOPE_KEY = 'devflow.files.changeScope';
+const HIDE_TESTS_KEY = 'devflow.files.hideTests';
+
+function readStoredPref(key: string): string | null {
+  try {
+    return window.localStorage.getItem(key);
+  } catch {
+    return null;
+  }
+}
+
+function writeStoredPref(key: string, value: string) {
+  try {
+    window.localStorage.setItem(key, value);
+  } catch {
+    // Storage can be unavailable in sandboxed frames; the choice then lasts for this view only.
+  }
+}
+
+/** File tab: changed files, the workspace tree and search; opening a file shows FileDetailView. */
+export function FileExplorerTab({
+  repoPath,
+  treeData,
+  loading,
+  includeIgnored,
+  isActive = true,
+  onToggleIncludeIgnored,
+  onRefreshTree,
+  onNotify,
+}: FileExplorerTabProps) {
+  const [searchQuery, setSearchQuery] = useState('');
+  const [changedRepoFilter, setChangedRepoFilter] = useState<string | null>(null);
+  const [changedSectionOpen, setChangedSectionOpen] = useState(true);
+  const [allFilesSectionOpen, setAllFilesSectionOpen] = useState(true);
+  const [highlightedTreePath, setHighlightedTreePath] = useState<string | null>(null);
+  const [searchResults, setSearchResults] = useState<FileSearchResult[]>([]);
+  const [searchLoading, setSearchLoading] = useState(false);
+  const [searchError, setSearchError] = useState<string | null>(null);
+  const [searchTruncated, setSearchTruncated] = useState(false);
+  const [openFileState, setOpenFileState] = useState<OpenFileState | CompareState | null>(null);
+  const [contextMenu, setContextMenu] = useState<ContextMenuState | null>(null);
+  const [changeScope, setChangeScope] = useState<ChangeScope>(() =>
+    readStoredPref(CHANGE_SCOPE_KEY) === 'pr' ? 'pr' : 'working',
+  );
+  const [hideTests, setHideTests] = useState(() => readStoredPref(HIDE_TESTS_KEY) === '1');
+  const [branchChanges, setBranchChanges] = useState<BranchChangesResponse | null>(null);
+  const [branchLoading, setBranchLoading] = useState(false);
+  const [branchError, setBranchError] = useState<string | null>(null);
+  const [newEntry, setNewEntry] = useState<NewEntryRequest | null>(null);
+
+  const dirRefs = useRef<Map<string, HTMLButtonElement>>(new Map());
+  const fileRefs = useRef<Map<string, HTMLButtonElement>>(new Map());
+  const searchReqIdRef = useRef(0);
+  const openSeqRef = useRef(0);
+  const branchReqIdRef = useRef(0);
+  const pendingRevealDirRef = useRef<string | null>(null);
+  const pendingRevealFileRef = useRef<string | null>(null);
+  const highlightTimerRef = useRef<number | null>(null);
+
+  const tree = useDirectoryTree({ repoPath, includeIgnored, treeData, onNotify });
+  const { expandToPaths } = tree;
+  const mcpMode = isMcpAppMode();
+  const rootPath = (treeData?.rootPath || repoPath || '').replace(/\/+$/, '');
+  // The list stays mounted (hidden) while a file is open, and comes back where it was.
+  const listVisible = isActive && !openFileState;
+  const listScroll = useScrollMemory(`files:${repoPath ?? ''}`, listVisible);
+  const changedListScroll = useScrollMemory<HTMLUListElement>(
+    `changed:${repoPath ?? ''}:${changeScope}`,
+    listVisible,
+  );
+
+  // Reset the list and close any open file when the workspace changes
+  useEffect(() => {
+    setOpenFileState(null);
+    setContextMenu(null);
+    setChangedRepoFilter(null);
+    setChangedSectionOpen(true);
+    setAllFilesSectionOpen(true);
+    setHighlightedTreePath(null);
+    setBranchChanges(null);
+    setBranchError(null);
+    setNewEntry(null);
+    pendingRevealDirRef.current = null;
+    pendingRevealFileRef.current = null;
+    if (highlightTimerRef.current) {
+      window.clearTimeout(highlightTimerRef.current);
+      highlightTimerRef.current = null;
+    }
+  }, [repoPath]);
+
+  useEffect(() => {
+    return () => {
+      if (highlightTimerRef.current) {
+        window.clearTimeout(highlightTimerRef.current);
+      }
+    };
+  }, []);
+
+  // Branch changes are fetched while "PR 전체" is shown, and again whenever the tree reloads
+  // (the tree reloads on git and file changes, so the list stays current).
+  useEffect(() => {
+    if (!repoPath || changeScope !== 'pr') {
+      branchReqIdRef.current += 1;
+      setBranchLoading(false);
+      return;
+    }
+    const reqId = ++branchReqIdRef.current;
+    setBranchLoading(true);
+    void (async () => {
+      try {
+        const qs = new URLSearchParams({ repoPath });
+        const data = await apiFetch<BranchChangesResponse>(
+          `/api/git/branch-changes?${qs.toString()}`,
+        );
+        if (reqId !== branchReqIdRef.current) return;
+        setBranchChanges(data);
+        setBranchError(null);
+      } catch (err) {
+        if (reqId !== branchReqIdRef.current) return;
+        setBranchError(err instanceof Error ? err.message : String(err));
+      } finally {
+        if (reqId === branchReqIdRef.current) setBranchLoading(false);
+      }
+    })();
+  }, [repoPath, changeScope, treeData]);
+
+  const branchFiles = branchChanges?.files;
+  const branchDiffBases = useMemo(() => {
+    const map = new Map<string, string>();
+    for (const item of branchFiles || []) {
+      if (item.diffBase) map.set(item.path, item.diffBase);
+    }
+    return map;
+  }, [branchFiles]);
+
+  const openFile = useCallback(
+    (path: string, initialViewMode?: ViewMode) => {
+      openSeqRef.current += 1;
+      setContextMenu(null);
+      // In "PR 전체" a file's diff covers the whole branch, not only uncommitted edits.
+      const diffBase = changeScope === 'pr' ? branchDiffBases.get(path) : undefined;
+      setOpenFileState({ kind: 'file', path, initialViewMode, diffBase, seq: openSeqRef.current });
+    },
+    [changeScope, branchDiffBases],
+  );
+
+  const openCompare = useCallback((left: string, right: string) => {
+    openSeqRef.current += 1;
+    setContextMenu(null);
+    setOpenFileState({ kind: 'compare', left, right, seq: openSeqRef.current });
+  }, []);
+
+  const selectChangeScope = useCallback((next: ChangeScope) => {
+    setChangeScope(next);
+    setChangedRepoFilter(null);
+    setChangedSectionOpen(true);
+    writeStoredPref(CHANGE_SCOPE_KEY, next);
+  }, []);
+
+  const toggleHideTests = useCallback(() => {
+    setHideTests((prev) => {
+      writeStoredPref(HIDE_TESTS_KEY, prev ? '0' : '1');
+      return !prev;
+    });
+  }, []);
+
+  const trimmedSearch = searchQuery.trim();
+  const isServerSearchActive = trimmedSearch.length > 0;
+  const workingChangedFiles = useMemo(() => treeData?.changedFiles || [], [treeData]);
+  const scopeFiles = useMemo<ChangedFileSummary[]>(
+    () => (changeScope === 'pr' ? branchFiles || [] : workingChangedFiles),
+    [changeScope, branchFiles, workingChangedFiles],
+  );
+  const hiddenTestCount = useMemo(
+    () => (hideTests ? scopeFiles.filter((item) => isTestPath(item.path)).length : 0),
+    [scopeFiles, hideTests],
+  );
+  const changedFiles = useMemo(
+    () => (hideTests ? scopeFiles.filter((item) => !isTestPath(item.path)) : scopeFiles),
+    [scopeFiles, hideTests],
+  );
+  const showChangedSection = changeScope === 'pr' || scopeFiles.length > 0;
+  const prBases = branchChanges?.bases || [];
+  const prBaseLabel = (() => {
+    const usable = prBases.filter((b) => b.baseRef && !b.error);
+    if (usable.length === 0) return null;
+    const refs = Array.from(new Set(usable.map((b) => b.baseRef)));
+    const commits = usable.reduce((sum, b) => sum + (b.commitCount || 0), 0);
+    return `${refs.length === 1 ? refs[0] : '각 레포 기본 브랜치'} 기준 · 커밋 ${commits}개 + 작업 중`;
+  })();
+  const prBaseMissing =
+    Boolean(branchChanges) && prBases.length > 0 && prBases.every((b) => b.error);
+
+  const treeSelection = useTreeSelection({
+    roots: treeData?.tree,
+    tree,
+    enabled: !isServerSearchActive && (allFilesSectionOpen || !showChangedSection),
+    escapeEnabled: listVisible && !contextMenu && !newEntry,
+    resetKey: repoPath,
+  });
+
+  const changedSubRepoGroups = useMemo(() => {
+    const counts = new Map<string, number>();
+    for (const item of changedFiles) {
+      if (item.subRepo) {
+        counts.set(item.subRepo, (counts.get(item.subRepo) || 0) + 1);
+      }
+    }
+    return Array.from(counts.entries()).map(([subRepo, count]) => ({ subRepo, count }));
+  }, [changedFiles]);
+
+  const activeChangedRepoFilter =
+    changedRepoFilter && changedSubRepoGroups.some((g) => g.subRepo === changedRepoFilter)
+      ? changedRepoFilter
+      : null;
+
+  const visibleChangedFiles = useMemo(
+    () =>
+      activeChangedRepoFilter
+        ? changedFiles.filter((item) => item.subRepo === activeChangedRepoFilter)
+        : changedFiles,
+    [changedFiles, activeChangedRepoFilter],
+  );
+
+  const changedSummary = useMemo(
+    () => summarizeChangedFiles(visibleChangedFiles),
+    [visibleChangedFiles],
+  );
+
+  const searchPartition = useMemo(
+    () => partitionSearchResults(searchResults, changedFiles, searchQuery),
+    [searchResults, changedFiles, searchQuery],
+  );
+
+  // Debounced server-side BFS search across entire workspace when searching tree
+  useEffect(() => {
+    if (!repoPath || !trimmedSearch) {
+      searchReqIdRef.current += 1;
+      setSearchResults([]);
+      setSearchLoading(false);
+      setSearchError(null);
+      setSearchTruncated(false);
+      return;
+    }
+
+    const reqId = ++searchReqIdRef.current;
+    const controller = typeof AbortController !== 'undefined' ? new AbortController() : null;
+
+    setSearchLoading(true);
+    setSearchError(null);
+
+    const timer = window.setTimeout(async () => {
+      try {
+        const qs = new URLSearchParams({
+          repoPath,
+          q: trimmedSearch,
+          includeIgnored: includeIgnored ? '1' : '0',
+          limit: '100',
+        });
+        const data = await apiFetch<FileSearchResponse>(
+          `/api/files/search?${qs.toString()}`,
+          controller ? { signal: controller.signal } : {},
+        );
+        if (reqId !== searchReqIdRef.current) return;
+        setSearchResults(data.results || []);
+        setSearchTruncated(Boolean(data.truncated));
+        setSearchError(null);
+      } catch (err) {
+        if (reqId !== searchReqIdRef.current) return;
+        if (err instanceof Error && err.name === 'AbortError') return;
+        setSearchResults([]);
+        setSearchTruncated(false);
+        setSearchError(err instanceof Error ? err.message : String(err));
+      } finally {
+        if (reqId === searchReqIdRef.current) {
+          setSearchLoading(false);
+        }
+      }
+    }, 180);
+
+    return () => {
+      window.clearTimeout(timer);
+      controller?.abort();
+    };
+  }, [repoPath, includeIgnored, trimmedSearch]);
+
+  const revealDirInTree = useCallback(
+    async (dirPath: string) => {
+      pendingRevealDirRef.current = dirPath;
+      pendingRevealFileRef.current = null;
+      setSearchQuery('');
+      setAllFilesSectionOpen(true);
+      await expandToPaths(getAncestorDirPaths(dirPath, true));
+    },
+    [expandToPaths],
+  );
+
+  const revealFileInTree = useCallback(
+    async (filePath: string) => {
+      pendingRevealFileRef.current = filePath;
+      pendingRevealDirRef.current = null;
+      setSearchQuery('');
+      setAllFilesSectionOpen(true);
+      await expandToPaths(getAncestorDirPaths(filePath, false));
+    },
+    [expandToPaths],
+  );
+
+  // Scroll revealed directory into view after leaving search results
+  useEffect(() => {
+    const target = pendingRevealDirRef.current;
+    if (!target || isServerSearchActive || !allFilesSectionOpen) return;
+    const el = dirRefs.current.get(target);
+    if (el) {
+      pendingRevealDirRef.current = null;
+      requestAnimationFrame(() => {
+        el.scrollIntoView({ block: 'center', behavior: 'smooth' });
+      });
+    }
+  }, [tree.expandedDirs, tree.loadedChildren, isServerSearchActive, allFilesSectionOpen]);
+
+  // Scroll revealed file into view and highlight temporarily
+  useEffect(() => {
+    const target = pendingRevealFileRef.current;
+    if (!target || isServerSearchActive || !allFilesSectionOpen) return;
+    const el = fileRefs.current.get(target);
+    if (el) {
+      pendingRevealFileRef.current = null;
+      requestAnimationFrame(() => {
+        el.scrollIntoView({ block: 'center', behavior: 'smooth' });
+      });
+      setHighlightedTreePath(target);
+      if (highlightTimerRef.current) {
+        window.clearTimeout(highlightTimerRef.current);
+      }
+      highlightTimerRef.current = window.setTimeout(() => {
+        setHighlightedTreePath((curr) => (curr === target ? null : curr));
+        highlightTimerRef.current = null;
+      }, 1800);
+    }
+  }, [tree.expandedDirs, tree.loadedChildren, isServerSearchActive, allFilesSectionOpen]);
+
+  const openContextMenu = useCallback((ev: ReactMouseEvent, target: ContextMenuTarget) => {
+    ev.preventDefault();
+    ev.stopPropagation();
+    setContextMenu({ ...target, x: ev.clientX, y: ev.clientY });
+  }, []);
+
+  const openContextMenuFromButton = useCallback(
+    (ev: ReactMouseEvent<HTMLButtonElement>, target: ContextMenuTarget) => {
+      ev.preventDefault();
+      ev.stopPropagation();
+      const rect = ev.currentTarget.getBoundingClientRect();
+      setContextMenu({ ...target, x: rect.right, y: rect.bottom + 4 });
+    },
+    [],
+  );
+
+  // Right-clicking a selected tree row acts on the whole selection; any other row
+  // replaces the selection with just itself.
+  const {
+    selected: treeSelected,
+    clear: clearTreeSelection,
+    selectedTargets: treeSelectedTargets,
+  } = treeSelection;
+  const openTreeContextMenu = useCallback(
+    (ev: ReactMouseEvent, target: ContextMenuTarget) => {
+      ev.preventDefault();
+      ev.stopPropagation();
+      const inSelection = treeSelected.has(target.path);
+      if (!inSelection) clearTreeSelection();
+      const selection = inSelection && treeSelected.size > 1 ? treeSelectedTargets() : undefined;
+      setContextMenu({ ...target, x: ev.clientX, y: ev.clientY, selection });
+    },
+    [treeSelected, clearTreeSelection, treeSelectedTargets],
+  );
+
+  const openTreeActionMenuFromButton = useCallback(
+    (ev: ReactMouseEvent<HTMLButtonElement>, target: ContextMenuTarget) => {
+      ev.preventDefault();
+      ev.stopPropagation();
+      const rect = ev.currentTarget.getBoundingClientRect();
+      const inSelection = treeSelected.has(target.path);
+      if (!inSelection) clearTreeSelection();
+      const selection = inSelection && treeSelected.size > 1 ? treeSelectedTargets() : undefined;
+      setContextMenu({ ...target, x: rect.right, y: rect.bottom + 4, selection });
+    },
+    [treeSelected, clearTreeSelection, treeSelectedTargets],
+  );
+
+  const startNewEntry = useCallback((kind: NewEntryKind, parentDir: string) => {
+    setContextMenu(null);
+    setNewEntry({ kind, parentDir });
+  }, []);
+
+  const createEntry = useCallback(
+    async (kind: NewEntryKind, relPath: string) => {
+      if (!repoPath) return;
+      const data = await apiFetch<FileCreateResponse>('/api/files/create', {
+        method: 'POST',
+        body: JSON.stringify({ repoPath, path: relPath, type: kind }),
+      });
+      onRefreshTree();
+      if (kind === 'file') {
+        onNotify(`새 파일을 만들었어요: ${data.path}`);
+        openFile(data.path, 'code');
+      } else {
+        onNotify(`새 폴더를 만들었어요: ${data.path}`);
+        void revealDirInTree(data.path);
+      }
+    },
+    [repoPath, onRefreshTree, onNotify, openFile, revealDirInTree],
+  );
+
+  if (!repoPath) {
+    return (
+      <div className="p-4">
+        <div className="rounded-md border border-dashed border-[var(--ui-border-strong)] p-5 text-center text-xs text-[var(--ui-muted)]">
+          Antigravity에서 프로젝트를 열면 워크스페이스 파일 트리와 변경 상태를 표시합니다.
+        </div>
+      </div>
+    );
+  }
+
+  const detailView = !openFileState ? null : openFileState.kind === 'compare' ? (
+    <FileCompareView
+      key={`compare:${openFileState.seq}`}
+      repoPath={repoPath}
+      left={openFileState.left}
+      right={openFileState.right}
+      onBack={() => setOpenFileState(null)}
+      onNotify={onNotify}
+    />
+  ) : (
+    <FileDetailView
+      key={`${openFileState.path}:${openFileState.seq}`}
+      repoPath={repoPath}
+      rootPath={rootPath}
+      filePath={openFileState.path}
+      initialViewMode={openFileState.initialViewMode}
+      diffBase={openFileState.diffBase}
+      isActive={isActive}
+      mcpMode={mcpMode}
+      onBack={() => setOpenFileState(null)}
+      onNotify={onNotify}
+    />
+  );
+
+  return (
+    <>
+      {detailView}
+      <div
+        className={openFileState ? 'hidden' : 'flex h-full min-h-0 flex-col'}
+        aria-hidden={openFileState ? true : undefined}
+      >
+        {/* Toolbar */}
+        <div className="shrink-0 space-y-2 border-b border-[var(--ui-border)] px-3.5 py-2.5">
+          <div className="flex flex-wrap items-center justify-between gap-1.5">
+            <div className="flex items-center gap-1.5">
+              <div
+                role="group"
+                aria-label="변경 파일 범위"
+                className="inline-flex items-center rounded-md border border-[var(--ui-border)] bg-[var(--ui-subtle)] p-0.5"
+              >
+                {(
+                  [
+                    { value: 'working', label: '작업 중', title: '아직 커밋하지 않은 변경' },
+                    {
+                      value: 'pr',
+                      label: 'PR 전체',
+                      title:
+                        '이 브랜치가 기본 브랜치에서 갈라진 뒤 바뀐 파일 전체 (커밋 + 작업 중)',
+                    },
+                  ] as const
+                ).map((opt) => {
+                  const selected = changeScope === opt.value;
+                  return (
+                    <button
+                      key={opt.value}
+                      type="button"
+                      aria-pressed={selected}
+                      title={opt.title}
+                      onClick={() => selectChangeScope(opt.value)}
+                      className={`flex h-6 items-center gap-1 rounded px-2 text-xs transition-colors cursor-pointer focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[var(--ui-primary)] ${
+                        selected
+                          ? 'bg-[var(--ui-card)] font-medium text-[var(--ui-fg)] shadow-xs'
+                          : 'text-[var(--ui-muted)] hover:text-[var(--ui-fg)]'
+                      }`}
+                    >
+                      {opt.value === 'pr' ? <GitPullRequest className="h-3 w-3" /> : null}
+                      {opt.label}
+                    </button>
+                  );
+                })}
+              </div>
+              <Button
+                type="button"
+                variant={hideTests ? 'secondary' : 'ghost'}
+                size="sm"
+                aria-pressed={hideTests}
+                onClick={toggleHideTests}
+                title="변경된 파일 목록에서 테스트 파일(tests/, __tests__/, *.test.*, *.spec.* 등) 숨기기"
+              >
+                {hideTests ? (
+                  <FlaskConicalOff className="h-3.5 w-3.5" />
+                ) : (
+                  <FlaskConical className="h-3.5 w-3.5" />
+                )}
+                테스트 제외
+              </Button>
+            </div>
+
+            <div className="flex items-center gap-1">
+              {!isServerSearchActive && allFilesSectionOpen && tree.expandedDirs.size > 0 ? (
+                <Button
+                  type="button"
+                  variant="ghost"
+                  size="icon"
+                  onClick={tree.collapseAll}
+                  title="열린 폴더 모두 접기"
+                  aria-label="열린 폴더 모두 접기"
+                >
+                  <ChevronsDownUp className="h-3.5 w-3.5" />
+                </Button>
+              ) : null}
+              <Button
+                type="button"
+                variant="ghost"
+                size="icon"
+                onClick={() => startNewEntry('file', '')}
+                title="새 파일 (폴더 안에 만들려면 폴더를 우클릭)"
+                aria-label="새 파일"
+              >
+                <FilePlus2 className="h-3.5 w-3.5" />
+              </Button>
+              <Button
+                type="button"
+                variant="ghost"
+                size="icon"
+                onClick={() => startNewEntry('dir', '')}
+                title="새 폴더 (폴더 안에 만들려면 폴더를 우클릭)"
+                aria-label="새 폴더"
+              >
+                <FolderPlus className="h-3.5 w-3.5" />
+              </Button>
+              <Button
+                type="button"
+                variant={includeIgnored ? 'secondary' : 'ghost'}
+                size="sm"
+                onClick={onToggleIncludeIgnored}
+                title="node_modules, dist 등 숨김/무시 폴더 포함 여부 전환"
+              >
+                {includeIgnored ? (
+                  <Eye className="h-3.5 w-3.5" />
+                ) : (
+                  <EyeOff className="h-3.5 w-3.5" />
+                )}
+                숨김폴더
+              </Button>
+              <Button
+                type="button"
+                variant="ghost"
+                size="icon"
+                onClick={onRefreshTree}
+                disabled={loading}
+                title="파일 트리 새로고침"
+                aria-label="파일 트리 새로고침"
+              >
+                <RefreshCw className={`h-3.5 w-3.5 ${loading ? 'animate-spin' : ''}`} />
+              </Button>
+            </div>
+          </div>
+
+          <div className="relative">
+            <Search className="pointer-events-none absolute left-2.5 top-1/2 h-3.5 w-3.5 -translate-y-1/2 text-[var(--ui-muted)]" />
+            <Input
+              type="search"
+              value={searchQuery}
+              onChange={(e) => setSearchQuery(e.target.value)}
+              placeholder="파일명 또는 경로 검색…"
+              aria-label="파일 검색"
+              className="pl-8"
+            />
+          </div>
+        </div>
+
+        {/* File Tree / Search Results */}
+        <div
+          ref={listScroll.ref}
+          onScroll={() => {
+            listScroll.onScroll();
+            if (contextMenu) setContextMenu(null);
+          }}
+          className="min-h-0 flex-1 overflow-y-auto"
+        >
+          {isServerSearchActive ? (
+            searchLoading &&
+            searchPartition.matchedChanged.length === 0 &&
+            searchPartition.otherResults.length === 0 ? (
+              <div className="flex items-center justify-center gap-2 p-6 text-xs text-[var(--ui-muted)]">
+                <Loader2 className="h-3.5 w-3.5 animate-spin" />
+                <span>전체 워크스페이스에서 검색 중…</span>
+              </div>
+            ) : searchError && searchPartition.matchedChanged.length === 0 ? (
+              <div className="p-4">
+                <div className="rounded-md border border-dashed border-[var(--ui-bad)] p-5 text-center text-xs text-[var(--ui-bad)]">
+                  검색 실패: {searchError}
+                </div>
+              </div>
+            ) : searchPartition.matchedChanged.length === 0 &&
+              searchPartition.otherResults.length === 0 ? (
+              <div className="p-4">
+                <div className="rounded-md border border-dashed border-[var(--ui-border-strong)] p-5 text-center text-xs text-[var(--ui-muted)]">
+                  검색 조건과 일치하는 파일 또는 폴더가 없습니다.
+                </div>
+              </div>
+            ) : (
+              <div>
+                {searchLoading ? (
+                  <div className="flex items-center gap-1.5 border-b border-[var(--ui-border)] px-3.5 py-1.5 text-[11px] text-[var(--ui-muted)]">
+                    <Loader2 className="h-3 w-3 animate-spin" />
+                    <span>검색 결과 갱신 중…</span>
+                  </div>
+                ) : null}
+                {searchError ? (
+                  <div className="border-b border-[var(--ui-border)] bg-[color-mix(in_srgb,var(--ui-bad)_8%,transparent)] px-3.5 py-1.5 text-[11px] text-[var(--ui-bad)]">
+                    전체 검색 오류: {searchError}
+                  </div>
+                ) : null}
+                {searchPartition.matchedChanged.length > 0 ? (
+                  <section aria-label="검색된 변경 파일">
+                    <div className="flex items-center justify-between gap-2 border-b border-[var(--ui-border)] bg-[var(--ui-section-bg)] px-3.5 py-1.5 text-xs">
+                      <span className="flex items-center gap-1.5 font-medium text-[var(--ui-fg)]">
+                        <GitCompare className="h-3.5 w-3.5 text-[var(--ui-changed)]" />
+                        <span>변경된 파일</span>
+                        <span className="font-mono-code tabular rounded bg-[color-mix(in_srgb,var(--ui-changed)_14%,transparent)] px-1.5 py-0.5 text-[10.5px] font-semibold leading-none text-[var(--ui-changed)]">
+                          {searchPartition.matchedChanged.length}
+                        </span>
+                      </span>
+                    </div>
+                    <ul className="divide-y divide-[var(--ui-border)] border-b border-[var(--ui-border-strong)] bg-[color-mix(in_srgb,var(--ui-changed)_4%,transparent)]">
+                      {searchPartition.matchedChanged.map((item) => (
+                        <ChangedFileRow
+                          key={item.path}
+                          item={item}
+                          compact
+                          onOpen={openFile}
+                          onContextMenu={openContextMenu}
+                          onActionMenu={openContextMenuFromButton}
+                        />
+                      ))}
+                    </ul>
+                  </section>
+                ) : null}
+                {searchPartition.otherResults.length > 0 ? (
+                  <section aria-label="전체 검색 결과">
+                    {searchPartition.matchedChanged.length > 0 ? (
+                      <div className="flex items-center gap-1.5 border-b border-[var(--ui-border)] bg-[var(--ui-section-bg)] px-3.5 py-1.5 text-xs font-medium text-[var(--ui-muted)]">
+                        <Folder className="h-3.5 w-3.5" />
+                        <span>전체 검색 결과</span>
+                      </div>
+                    ) : null}
+                    <ul className="divide-y divide-[var(--ui-border)]">
+                      {searchPartition.otherResults.map((item) => (
+                        <SearchResultRow
+                          key={`${item.type}:${item.path}`}
+                          item={item}
+                          onOpen={openFile}
+                          onRevealDir={(path) => void revealDirInTree(path)}
+                          onContextMenu={openContextMenu}
+                          onActionMenu={openContextMenuFromButton}
+                        />
+                      ))}
+                    </ul>
+                  </section>
+                ) : null}
+                {searchTruncated ? (
+                  <div className="px-3.5 py-2 text-[11px] text-[var(--ui-muted)]">
+                    검색 결과가 많아 상위 항목만 표시되었습니다. 검색어를 더 구체적으로 입력해
+                    보세요.
+                  </div>
+                ) : null}
+              </div>
+            )
+          ) : loading && !treeData ? (
+            <div className="flex items-center justify-center gap-2 p-6 text-xs text-[var(--ui-muted)]">
+              <Loader2 className="h-3.5 w-3.5 animate-spin" />
+              <span>파일 목록을 불러오는 중…</span>
+            </div>
+          ) : !treeData || (treeData.tree.length === 0 && !showChangedSection) ? (
+            <div className="p-4">
+              <div className="rounded-md border border-dashed border-[var(--ui-border-strong)] p-5 text-center text-xs text-[var(--ui-muted)]">
+                표시할 파일이 없습니다.
+              </div>
+            </div>
+          ) : showChangedSection ? (
+            <div>
+              <section
+                aria-label={changeScope === 'pr' ? 'PR 변경 파일' : '변경된 파일'}
+                className="border-b border-[var(--ui-border-strong)]"
+              >
+                <button
+                  type="button"
+                  aria-expanded={changedSectionOpen}
+                  onClick={() => setChangedSectionOpen((prev) => !prev)}
+                  className="sticky top-0 z-10 flex w-full items-center justify-between gap-2 border-b border-[var(--ui-border)] bg-[var(--ui-section-bg)] px-3.5 py-1.5 text-left text-xs transition-colors hover:bg-[var(--ui-section-hover)] cursor-pointer"
+                >
+                  <span className="flex min-w-0 items-center gap-1.5 font-medium text-[var(--ui-fg)]">
+                    <ChevronDown
+                      className={`h-3.5 w-3.5 shrink-0 text-[var(--ui-muted)] motion-safe:transition-transform ${
+                        changedSectionOpen ? '' : '-rotate-90'
+                      }`}
+                    />
+                    {changeScope === 'pr' ? (
+                      <GitPullRequest className="h-3.5 w-3.5 shrink-0 text-[var(--ui-changed)]" />
+                    ) : (
+                      <GitCompare className="h-3.5 w-3.5 shrink-0 text-[var(--ui-changed)]" />
+                    )}
+                    <span className="truncate">
+                      {changeScope === 'pr' ? 'PR 변경 파일' : '변경된 파일'}
+                    </span>
+                    <span className="font-mono-code tabular rounded bg-[color-mix(in_srgb,var(--ui-changed)_14%,transparent)] px-1.5 py-0.5 text-[10.5px] font-semibold leading-none text-[var(--ui-changed)]">
+                      {changedFiles.length}
+                    </span>
+                    {changeScope === 'pr' && branchLoading ? (
+                      <Loader2 className="h-3 w-3 shrink-0 animate-spin text-[var(--ui-muted)]" />
+                    ) : null}
+                  </span>
+                  {changedSummary.counts.length > 0 ? (
+                    <span className="font-mono-code tabular flex shrink-0 items-center gap-1.5 text-[10.5px]">
+                      {changedSummary.counts.map((c) => (
+                        <span key={c.status} className={STATUS_SUMMARY_COLOR_CLASSES[c.status]}>
+                          {c.label} {c.count}
+                        </span>
+                      ))}
+                    </span>
+                  ) : null}
+                </button>
+                {changedSectionOpen ? (
+                  <div>
+                    {(changeScope === 'pr' && (prBaseLabel || branchError || prBaseMissing)) ||
+                    hiddenTestCount > 0 ? (
+                      <div className="flex flex-wrap items-center gap-x-2 gap-y-0.5 border-b border-[var(--ui-border)] bg-[var(--ui-subtle)] px-3.5 py-1 text-[11px] text-[var(--ui-muted)]">
+                        {changeScope === 'pr' && branchError ? (
+                          <span className="text-[var(--ui-bad)]">
+                            브랜치 변경 조회 실패: {branchError}
+                          </span>
+                        ) : changeScope === 'pr' && prBaseMissing ? (
+                          <span>비교할 기본 브랜치(main/master)를 찾지 못했어요.</span>
+                        ) : changeScope === 'pr' && prBaseLabel ? (
+                          <span className="font-mono-code truncate">{prBaseLabel}</span>
+                        ) : null}
+                        {hiddenTestCount > 0 ? (
+                          <span className="ml-auto flex items-center gap-1">
+                            <FlaskConicalOff className="h-3 w-3" />
+                            테스트 {hiddenTestCount}개 숨김
+                          </span>
+                        ) : null}
+                      </div>
+                    ) : null}
+                    {changedSubRepoGroups.length >= 2 ? (
+                      <div className="flex flex-wrap items-center gap-1 border-b border-[var(--ui-border)] bg-[var(--ui-subtle)] px-3.5 py-1.5 text-[11px]">
+                        <button
+                          type="button"
+                          onClick={() => setChangedRepoFilter(null)}
+                          className={`rounded px-1.5 py-0.5 transition-colors cursor-pointer ${
+                            activeChangedRepoFilter === null
+                              ? 'bg-[var(--ui-card)] font-medium text-[var(--ui-fg)] shadow-xs'
+                              : 'text-[var(--ui-muted)] hover:text-[var(--ui-fg)]'
+                          }`}
+                        >
+                          전체 {changedFiles.length}
+                        </button>
+                        {changedSubRepoGroups.map((grp) => {
+                          const selected = activeChangedRepoFilter === grp.subRepo;
+                          return (
+                            <button
+                              key={grp.subRepo}
+                              type="button"
+                              onClick={() => setChangedRepoFilter(selected ? null : grp.subRepo)}
+                              className={`font-mono-code rounded px-1.5 py-0.5 transition-colors cursor-pointer ${
+                                selected
+                                  ? 'bg-[var(--ui-card)] font-medium text-[var(--ui-fg)] shadow-xs'
+                                  : 'text-[var(--ui-muted)] hover:text-[var(--ui-fg)]'
+                              }`}
+                            >
+                              {grp.subRepo} {grp.count}
+                            </button>
+                          );
+                        })}
+                      </div>
+                    ) : null}
+                    <ul
+                      ref={changedListScroll.ref}
+                      onScroll={() => {
+                        changedListScroll.onScroll();
+                        if (contextMenu) setContextMenu(null);
+                      }}
+                      className={`divide-y divide-[var(--ui-border)] bg-[color-mix(in_srgb,var(--ui-changed)_4%,transparent)] ${
+                        allFilesSectionOpen ? 'max-h-[240px] overflow-y-auto' : ''
+                      }`}
+                    >
+                      {visibleChangedFiles.map((item) => (
+                        <ChangedFileRow
+                          key={item.path}
+                          item={item}
+                          compact
+                          onOpen={openFile}
+                          onContextMenu={openContextMenu}
+                          onActionMenu={openContextMenuFromButton}
+                        />
+                      ))}
+                      {visibleChangedFiles.length === 0 ? (
+                        <li className="px-3.5 py-3 text-center text-[11.5px] text-[var(--ui-muted)]">
+                          {changeScope === 'pr' && branchLoading && !branchChanges
+                            ? '브랜치 변경을 불러오는 중…'
+                            : hiddenTestCount > 0
+                              ? '테스트 파일 말고는 바뀐 게 없어요.'
+                              : changeScope === 'pr'
+                                ? '이 브랜치에서 바뀐 파일이 없어요.'
+                                : '바뀐 파일이 없어요.'}
+                        </li>
+                      ) : null}
+                    </ul>
+                  </div>
+                ) : null}
+              </section>
+
+              <section aria-label="전체 파일">
+                <button
+                  type="button"
+                  aria-expanded={allFilesSectionOpen}
+                  onClick={() => setAllFilesSectionOpen((prev) => !prev)}
+                  className="sticky top-0 z-10 flex w-full items-center justify-between gap-2 border-b border-[var(--ui-border)] bg-[var(--ui-section-bg)] px-3.5 py-1.5 text-left text-xs transition-colors hover:bg-[var(--ui-section-hover)] cursor-pointer"
+                >
+                  <span className="flex min-w-0 items-center gap-1.5 font-medium text-[var(--ui-soft)]">
+                    <ChevronDown
+                      className={`h-3.5 w-3.5 shrink-0 text-[var(--ui-muted)] motion-safe:transition-transform ${
+                        allFilesSectionOpen ? '' : '-rotate-90'
+                      }`}
+                    />
+                    <Folder className="h-3.5 w-3.5 shrink-0 text-[var(--ui-muted)]" />
+                    <span className="truncate">전체 파일</span>
+                  </span>
+                </button>
+                {allFilesSectionOpen ? (
+                  <div className="py-1">
+                    <FileTreeNodes
+                      nodes={treeData.tree}
+                      tree={tree}
+                      selection={treeSelection}
+                      highlightedPath={highlightedTreePath}
+                      dirRefs={dirRefs}
+                      fileRefs={fileRefs}
+                      onOpenFile={openFile}
+                      onContextMenu={openTreeContextMenu}
+                      onActionMenu={openTreeActionMenuFromButton}
+                    />
+                    {treeData.truncated ? (
+                      <div className="px-3.5 py-2 text-[11px] text-[var(--ui-muted)]">
+                        이 폴더의 항목이 많아 상위 5,000개만 표시되었습니다. 검색을 이용해 보세요.
+                      </div>
+                    ) : null}
+                  </div>
+                ) : null}
+              </section>
+            </div>
+          ) : (
+            <div className="py-1">
+              <FileTreeNodes
+                nodes={treeData.tree}
+                tree={tree}
+                selection={treeSelection}
+                highlightedPath={highlightedTreePath}
+                dirRefs={dirRefs}
+                fileRefs={fileRefs}
+                onOpenFile={openFile}
+                onContextMenu={openTreeContextMenu}
+                onActionMenu={openTreeActionMenuFromButton}
+              />
+              {treeData.truncated ? (
+                <div className="px-3.5 py-2 text-[11px] text-[var(--ui-muted)]">
+                  이 폴더의 항목이 많아 상위 5,000개만 표시되었습니다. 검색을 이용해 보세요.
+                </div>
+              ) : null}
+            </div>
+          )}
+        </div>
+
+        {contextMenu ? (
+          <FileContextMenu
+            contextMenu={contextMenu}
+            repoPath={repoPath}
+            rootPath={rootPath}
+            mcpMode={mcpMode}
+            onClose={() => setContextMenu(null)}
+            onOpenDiff={(path) => openFile(path, 'diff')}
+            onCompareFiles={openCompare}
+            onRevealInTree={(path) => void revealFileInTree(path)}
+            onNewEntry={startNewEntry}
+            onNotify={onNotify}
+          />
+        ) : null}
+
+        <NewEntryDialog
+          request={newEntry}
+          onOpenChange={(open) => {
+            if (!open) setNewEntry(null);
+          }}
+          onSubmit={createEntry}
+        />
+      </div>
+    </>
+  );
+}
