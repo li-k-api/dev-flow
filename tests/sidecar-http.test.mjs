@@ -3542,4 +3542,78 @@ describe('sidecar HTTP + SSE server', () => {
       rmSync(csDataDir, { recursive: true, force: true });
     }
   });
+
+  it('serves POST /api/diagrams/render with per-block isolation and returns baseRevision metadata for images/SVGs', async () => {
+    const dgDataDir = mkdtempSync(join(tmpdir(), 'sidecar-dg-data-'));
+    const dgRepoDir = realpathSync(mkdtempSync(join(tmpdir(), 'sidecar-dg-repo-')));
+    mkdirSync(join(dgRepoDir, '.git'), { recursive: true });
+    writeFileSync(join(dgRepoDir, 'new.svg'), '<svg xmlns="http://www.w3.org/2000/svg"></svg>');
+    writeFileSync(join(dgRepoDir, 'mod.png'), Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x00, 0x01]));
+
+    const dgServer = createSidecarServer({
+      port: 0,
+      token,
+      dataDir: dgDataDir,
+      watchGit: false,
+      git: {
+        resolveGitRepo: async () => ({
+          isGitRepo: true,
+          repoPath: dgRepoDir,
+          branch: 'main',
+          dirtyCount: 2,
+        }),
+        getFileWorkingTreeStatus: async (_r, p) =>
+          p === 'new.svg'
+            ? { path: 'new.svg', status: '?', staged: false, unstaged: false }
+            : { path: 'mod.png', status: 'M', staged: false, unstaged: true },
+        getFileDiff: async () => '',
+      },
+      github: {},
+    });
+    const { port: dgPort } = await dgServer.start();
+    const headers = { 'X-Sidecar-Token': token, 'Content-Type': 'application/json' };
+
+    try {
+      const renderRes = await fetch(`http://127.0.0.1:${dgPort}/api/diagrams/render`, {
+        method: 'POST',
+        headers,
+        body: JSON.stringify({
+          theme: 'light',
+          blocks: [
+            { id: 'ok', source: 'flowchart LR\n  A --> B' },
+            { id: 'unsup', source: 'gantt\n  title X' },
+            { id: 'bad', source: 'invalidHeader\n  A --> B' },
+          ],
+        }),
+      });
+      assert.equal(renderRes.status, 200);
+      const { results } = await renderRes.json();
+      assert.equal(results.ok.ok, true);
+      assert.match(results.ok.svg, /<svg\b/i);
+      assert.equal(results.unsup.ok, false);
+      assert.equal(results.unsup.unsupported, true);
+      assert.equal(results.bad.ok, false);
+
+      const newSvgMeta = await (
+        await fetch(
+          `http://127.0.0.1:${dgPort}/api/files/content?repoPath=${encodeURIComponent(dgRepoDir)}&path=new.svg`,
+          { headers },
+        )
+      ).json();
+      assert.equal(newSvgMeta.hasBaseRevision, false);
+
+      const modPngMeta = await (
+        await fetch(
+          `http://127.0.0.1:${dgPort}/api/files/content?repoPath=${encodeURIComponent(dgRepoDir)}&path=mod.png`,
+          { headers },
+        )
+      ).json();
+      assert.equal(modPngMeta.hasBaseRevision, true);
+      assert.equal(modPngMeta.baseRef, 'HEAD');
+    } finally {
+      await dgServer.stop();
+      rmSync(dgRepoDir, { recursive: true, force: true });
+      rmSync(dgDataDir, { recursive: true, force: true });
+    }
+  });
 });

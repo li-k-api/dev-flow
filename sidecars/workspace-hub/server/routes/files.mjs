@@ -8,6 +8,7 @@ import {
   writeFileSync,
 } from 'node:fs';
 import { dirname, extname, isAbsolute, relative } from 'node:path';
+import { renderMermaidToSafeSvg } from '../../../../src/diagram-render.mjs';
 import { findOwningSubRepo } from '../../../../src/git.mjs';
 import { buildHtmlPreviewDocument } from '../../../../src/html-source-map.mjs';
 import { buildSvgPreviewDocumentWithCsp } from '../../../../src/svg-source-map.mjs';
@@ -53,6 +54,9 @@ const BROWSER_OPEN_EXTS = new Set([
 ]);
 
 const MAX_TEXT_FILE_BYTES = 1024 * 1024;
+const MAX_DIAGRAM_BLOCKS_PER_REQUEST = 20;
+const MAX_DIAGRAM_CACHE_ENTRIES = 100;
+const diagramRenderCache = new Map();
 // Sandbox for workspace documents served to previews: scripts and forms run, but in an
 // opaque origin with no access to the sidecar's API, storage or the panel around it.
 const PREVIEW_SANDBOX_CSP = 'sandbox allow-scripts allow-forms allow-modals allow-popups';
@@ -330,6 +334,14 @@ export function registerFilesRoutes(router, ctx) {
     }
 
     const isBinaryPreviewAsset = (isImage && ext !== '.svg') || previewKind === 'pdf';
+    const baseRef = diffBase || 'HEAD';
+    const basePath = fileStatus?.oldPath || relPath;
+    const hasBaseRevision = Boolean(
+      (isImage || isSvg) &&
+        diffRepoPath &&
+        fileStatus?.status !== '?' &&
+        fileStatus?.status !== 'A',
+    );
     if (isBinaryPreviewAsset) {
       sendJson(res, 200, {
         path: relPath,
@@ -345,6 +357,7 @@ export function registerFilesRoutes(router, ctx) {
         content: null,
         status: fileStatus,
         diff: '',
+        ...(isImage ? { baseRef, basePath, hasBaseRevision } : {}),
       });
       return;
     }
@@ -412,10 +425,64 @@ export function registerFilesRoutes(router, ctx) {
           fileStatus?.status !== 'A',
       ),
       blameRepoPath: diffRepoPath,
+      ...(isImage || isSvg ? { baseRef, basePath, hasBaseRevision } : {}),
       status: fileStatus,
       diff,
       previewUrl: isHtml || isSvg ? previewKeyedUrl(rootReal, relPath, 'preview') : null,
     });
+    return;
+  });
+
+  // Serve the file's bytes at a specific git ref (`HEAD` or commit SHA) for visual image/SVG diff.
+  router.add('GET', '/api/files/raw-at-ref', async ({ res, url }) => {
+    const rootReal = resolveWorkspaceRoot(url.searchParams.get('repoPath'));
+    const reqPath = url.searchParams.get('path') || '';
+    const ref = url.searchParams.get('ref')?.trim() || 'HEAD';
+    if (ref !== 'HEAD' && !/^[0-9a-f]{7,40}$/i.test(ref)) {
+      sendJson(res, 400, { error: 'Invalid git ref' });
+      return;
+    }
+    const { relPath } = resolveWorkspaceFile(rootReal, reqPath, { allowMissing: true });
+    if (isInsideGitDir(relPath)) {
+      sendJson(res, 403, { error: 'Files inside .git cannot be read' });
+      return;
+    }
+    const { git: gitInfo } = await resolveRepoContext(rootReal, {
+      includeStatus: false,
+      includeMerge: false,
+    });
+    let owningRepoPath = null;
+    let owningRelPath = null;
+    if (gitInfo.isGitRepo && gitInfo.repoPath) {
+      owningRepoPath = rootReal;
+      owningRelPath = relPath;
+    } else if (
+      gitInfo.isMultiRepo &&
+      Array.isArray(gitInfo.subRepos) &&
+      gitInfo.subRepos.length > 0
+    ) {
+      const owned = findOwningSubRepo(gitInfo.subRepos, relPath);
+      if (owned?.repoRelPath) {
+        owningRepoPath = owned.subRepo.repoPath;
+        owningRelPath = owned.repoRelPath;
+      }
+    }
+    if (!owningRepoPath || !owningRelPath || typeof git.getFileAtRef !== 'function') {
+      sendJson(res, 404, { error: 'Base revision not found' });
+      return;
+    }
+    const buf = await git.getFileAtRef(owningRepoPath, owningRelPath, ref);
+    if (!buf) {
+      sendJson(res, 404, { error: 'Base revision not found' });
+      return;
+    }
+    const mime = ASSET_MIME_TYPES[extname(relPath).toLowerCase()] || 'application/octet-stream';
+    const headers = { 'Content-Type': mime, 'Cache-Control': 'no-store' };
+    if (/^(text\/html|image\/svg\+xml|application\/xml|text\/xml|application\/xhtml)/.test(mime)) {
+      headers['Content-Security-Policy'] = PREVIEW_SANDBOX_CSP;
+    }
+    res.writeHead(200, headers);
+    res.end(buf);
     return;
   });
 
@@ -675,6 +742,39 @@ export function registerFilesRoutes(router, ctx) {
     const targetUrl = `http://127.0.0.1:${port}${previewKeyedUrl(rootReal, relPath)}`;
     await openExternal(targetUrl);
     sendJson(res, 200, { ok: true, url: targetUrl });
+    return;
+  });
+
+  // Offline Mermaid diagram batch rendering with LRU caching and per-block error isolation.
+  router.add('POST', '/api/diagrams/render', async ({ req, res }) => {
+    const body = await readBodyJson(req, 1024 * 1024);
+    const theme = body?.theme === 'dark' ? 'dark' : 'light';
+    const rawBlocks = Array.isArray(body?.blocks) ? body.blocks : [];
+    const blocks = rawBlocks.slice(0, MAX_DIAGRAM_BLOCKS_PER_REQUEST);
+    const results = {};
+
+    for (const block of blocks) {
+      const id = typeof block?.id === 'string' && block.id ? block.id.slice(0, 64) : '';
+      if (!id) continue;
+      const source = typeof block?.source === 'string' ? block.source : '';
+      const cacheKey = createHash('sha256').update(`${theme}\0${source}`).digest('hex');
+      if (diagramRenderCache.has(cacheKey)) {
+        const cached = diagramRenderCache.get(cacheKey);
+        diagramRenderCache.delete(cacheKey);
+        diagramRenderCache.set(cacheKey, cached);
+        results[id] = cached;
+        continue;
+      }
+      const outcome = renderMermaidToSafeSvg(source, { theme });
+      if (diagramRenderCache.size >= MAX_DIAGRAM_CACHE_ENTRIES) {
+        const oldestKey = diagramRenderCache.keys().next().value;
+        if (oldestKey !== undefined) diagramRenderCache.delete(oldestKey);
+      }
+      diagramRenderCache.set(cacheKey, outcome);
+      results[id] = outcome;
+    }
+
+    sendJson(res, 200, { results });
     return;
   });
 }

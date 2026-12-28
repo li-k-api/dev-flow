@@ -241,6 +241,114 @@ body,
   line-height: 1.5;
 }
 
+.markdown-preview .md-diagram-actions {
+  display: inline-flex;
+  align-items: center;
+  gap: 0.25rem;
+}
+
+.markdown-preview .md-diagram-toggle-btn {
+  height: 22px;
+  padding: 0 0.45rem;
+  border: 1px solid var(--ui-border);
+  border-radius: 4px;
+  background: var(--ui-card);
+  color: var(--ui-soft);
+  font-size: 10.5px;
+  line-height: 1;
+  cursor: pointer;
+  transition:
+    background-color 120ms ease,
+    color 120ms ease;
+}
+
+.markdown-preview .md-diagram-toggle-btn:hover {
+  background: var(--ui-hover);
+  color: var(--ui-fg);
+}
+
+.markdown-preview .md-diagram-stage {
+  display: flex;
+  justify-content: center;
+  align-items: center;
+  padding: 0.85rem;
+  overflow-x: auto;
+  background: var(--ui-card);
+}
+
+.markdown-preview .md-diagram-stage svg {
+  max-width: 100%;
+  height: auto;
+  display: block;
+}
+
+.markdown-preview .md-diagram-error {
+  margin: 0.5rem 0.75rem 0;
+  padding: 0.45rem 0.65rem;
+  border: 1px solid color-mix(in srgb, var(--ui-warn) 35%, transparent);
+  border-radius: 5px;
+  background: color-mix(in srgb, var(--ui-warn) 10%, transparent);
+  color: var(--ui-warn);
+  font-size: 11.5px;
+  line-height: 1.45;
+}
+
+.markdown-preview .md-diagram-block[data-md-diagram-view="diagram"] .md-diagram-source {
+  display: none;
+}
+
+.markdown-preview .md-diagram-block[data-md-diagram-view="source"] .md-diagram-stage {
+  display: none;
+}
+
+/* Native accessible range slider for image/SVG visual comparison */
+.visual-diff-range {
+  --slider-track-size: 4px;
+  --slider-thumb-size: 16px;
+  appearance: none;
+  height: 28px;
+  background: transparent;
+}
+
+.visual-diff-range::-webkit-slider-runnable-track {
+  height: var(--slider-track-size);
+  border-radius: 999px;
+  background: var(--ui-border-strong);
+}
+
+.visual-diff-range::-webkit-slider-thumb {
+  -webkit-appearance: none;
+  appearance: none;
+  width: var(--slider-thumb-size);
+  height: var(--slider-thumb-size);
+  margin-top: calc((var(--slider-track-size) - var(--slider-thumb-size)) / 2);
+  border-radius: 50%;
+  background: var(--ui-primary);
+  border: 2px solid var(--ui-card);
+  box-shadow: 0 1px 4px rgba(0, 0, 0, 0.3);
+}
+
+.visual-diff-range::-moz-range-track {
+  height: var(--slider-track-size);
+  border-radius: 999px;
+  background: var(--ui-border-strong);
+}
+
+.visual-diff-range::-moz-range-thumb {
+  width: var(--slider-thumb-size);
+  height: var(--slider-thumb-size);
+  border-radius: 50%;
+  background: var(--ui-primary);
+  border: 2px solid var(--ui-card);
+  box-shadow: 0 1px 4px rgba(0, 0, 0, 0.3);
+}
+
+.visual-diff-range:focus-visible {
+  outline: 2px solid var(--ui-primary);
+  outline-offset: 2px;
+  border-radius: 6px;
+}
+
 .markdown-preview blockquote {
   margin: 0.75em 0;
   padding: 0.25em 0.85em;

@@ -466,6 +466,12 @@ export interface FileContentResponse {
   blameAvailable?: boolean;
   /** Owning Git repository path for blame (differs from workspace root in multi-repo mode). */
   blameRepoPath?: string | null;
+  /** Base ref for visual image/SVG before-after comparison (`HEAD` or `diffBase`). */
+  baseRef?: string | null;
+  /** Path at `baseRef` (tracks `oldPath` for renames). */
+  basePath?: string | null;
+  /** Whether a base revision exists for visual comparison (false for newly added/untracked). */
+  hasBaseRevision?: boolean;
   status: ChangedFileSummary | null;
   diff: string;
 }

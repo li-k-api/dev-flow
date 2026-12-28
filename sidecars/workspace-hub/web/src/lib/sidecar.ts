@@ -280,6 +280,52 @@ export async function fetchRawAsText(repoPath: string, relPath: string): Promise
   return res.text();
 }
 
+export async function fetchRawAtRefAsDataUrl(
+  repoPath: string,
+  relPath: string,
+  ref = 'HEAD',
+): Promise<string> {
+  const qs = new URLSearchParams({ repoPath, path: relPath, ref });
+  if (mcpConnected && mcpApp) {
+    const sc = await callDevFlowRpc({
+      method: 'GET',
+      path: `/api/files/raw-at-ref?${qs.toString()}`,
+      responseType: 'dataUrl',
+    });
+    if (sc.ok === false || !sc.dataUrl) {
+      throw new Error(sc.data?.error || `HTTP ${sc.status ?? 500}`);
+    }
+    return sc.dataUrl;
+  }
+  const token = getUrlToken();
+  if (token) qs.set('token', token);
+  return `/api/files/raw-at-ref?${qs.toString()}`;
+}
+
+export async function fetchRawAtRefAsText(
+  repoPath: string,
+  relPath: string,
+  ref = 'HEAD',
+): Promise<string> {
+  const qs = new URLSearchParams({ repoPath, path: relPath, ref });
+  if (mcpConnected && mcpApp) {
+    const sc = await callDevFlowRpc({
+      method: 'GET',
+      path: `/api/files/raw-at-ref?${qs.toString()}`,
+      responseType: 'text',
+    });
+    if (sc.ok === false) {
+      throw new Error(sc.text || `HTTP ${sc.status ?? 500}`);
+    }
+    return sc.text || '';
+  }
+  const token = getUrlToken();
+  if (token) qs.set('token', token);
+  const res = await fetch(`/api/files/raw-at-ref?${qs.toString()}`);
+  if (!res.ok) throw new Error(`HTTP ${res.status}`);
+  return res.text();
+}
+
 function toFileUri(absPath: string): string {
   const normalized = absPath.replace(/\\/g, '/');
   const prefixed = normalized.startsWith('/') ? normalized : `/${normalized}`;

@@ -56,6 +56,7 @@ import { HtmlPreviewPane } from './HtmlPreviewPane';
 import { type SvgBgMode, type SvgMeta, SvgPreviewPane } from './SvgPreviewPane';
 import { UnifiedDiffView } from './UnifiedDiffView';
 import { joinRootPath } from './utils';
+import { VisualDiffView } from './VisualDiffView';
 
 // CodeMirror and its language packs are the bulk of the bundle; load them when a file is first shown as code.
 const CodeViewer = lazy(() =>
@@ -108,6 +109,7 @@ export function FileDetailView({
   const [contentLoading, setContentLoading] = useState(false);
   const [contentError, setContentError] = useState<string | null>(null);
   const [viewMode, setViewMode] = useState<ViewMode>('code');
+  const [svgDiffMode, setSvgDiffMode] = useState<'visual' | 'text'>('visual');
   const [pickerEnabled, setPickerEnabled] = useState(false);
   const [lastPicked, setLastPicked] = useState<PickedHtmlComponent | null>(null);
   const [highlightRange, setHighlightRange] = useState<{ start: number; end: number } | null>(null);
@@ -392,7 +394,15 @@ export function FileDetailView({
   const usesCrlf = Boolean(fileContent?.content?.includes('\r\n'));
   const dirty = draft !== null && draft !== savedText;
   const canEdit = Boolean(canShowCode && fileContent?.editable);
+  const isMarkdownFile = previewKind === 'markdown';
   const canToggleBlame = Boolean(canShowCode && fileContent?.blameAvailable);
+  const effectivePreviewContent = useMemo(() => {
+    if (!fileContent) return null;
+    if (isMarkdownFile && draft !== null) {
+      return { ...fileContent, content: draft };
+    }
+    return fileContent;
+  }, [fileContent, isMarkdownFile, draft]);
 
   const fetchBlameWindow = useCallback(
     async (opts?: { startLine?: number; endLine?: number }) => {
@@ -581,6 +591,29 @@ export function FileDetailView({
     window.addEventListener('keydown', onKeyDown);
     return () => window.removeEventListener('keydown', onKeyDown);
   }, [isActive, editing, saveFile]);
+
+  // Global Cmd+E / Ctrl+E quick toggle between Markdown preview and code edit mode
+  useEffect(() => {
+    if (!isActive || !isMarkdownFile || !canEdit) return;
+    const onKeyDown = (ev: KeyboardEvent) => {
+      if (ev.defaultPrevented) return;
+      if (
+        (ev.metaKey || ev.ctrlKey) &&
+        !ev.altKey &&
+        !ev.shiftKey &&
+        ev.key.toLowerCase() === 'e'
+      ) {
+        ev.preventDefault();
+        if (viewMode === 'preview') {
+          startEditing();
+        } else {
+          setViewMode('preview');
+        }
+      }
+    };
+    window.addEventListener('keydown', onKeyDown);
+    return () => window.removeEventListener('keydown', onKeyDown);
+  }, [isActive, isMarkdownFile, canEdit, viewMode, startEditing]);
 
   // Global Cmd+F / Ctrl+F shortcut when detail document is open in active File tab
   useEffect(() => {
@@ -1010,11 +1043,19 @@ export function FileDetailView({
                 <button
                   type="button"
                   aria-pressed={viewMode === 'preview'}
-                  disabled={dirty}
-                  title={dirty ? '저장하거나 편집을 끝낸 뒤 전환할 수 있습니다' : undefined}
+                  disabled={dirty && !isMarkdownFile}
+                  title={
+                    dirty && !isMarkdownFile
+                      ? '저장하거나 편집을 끝낸 뒤 전환할 수 있습니다'
+                      : isMarkdownFile
+                        ? '미리보기 (⌘E)'
+                        : undefined
+                  }
                   onClick={() => {
-                    setEditing(false);
-                    setDraft(null);
+                    if (!isMarkdownFile) {
+                      setEditing(false);
+                      setDraft(null);
+                    }
                     setViewMode('preview');
                   }}
                   className={`rounded px-2 py-0.5 transition-colors cursor-pointer disabled:cursor-not-allowed disabled:opacity-50 ${
@@ -1528,36 +1569,147 @@ export function FileDetailView({
           ) : null}
         </div>
       ) : viewMode === 'preview' && canPreviewPane ? (
-        <FilePreviewPane
-          repoPath={repoPath}
-          filePath={selectedPath}
-          fileContent={fileContent}
-          rawUrl={mcpMode ? mcpRawDataUrl : rawUrl}
-          onNotify={onNotify}
-          onOpenNativeTab={mcpMode ? handleOpenInNativeTab : undefined}
-          findQuery={findOpen ? findQuery : ''}
-          findCaseSensitive={findCaseSensitive}
-          findActiveIndex={findActiveIndex}
-          onFindMatchCountChange={setReportedFindTotal}
-          focusFilterSignal={filterFocusSignal}
-        />
+        <div className="flex min-h-0 flex-1 flex-col overflow-hidden">
+          {isMarkdownFile && editing && dirty ? (
+            <div className="flex shrink-0 flex-wrap items-center justify-between gap-2 border-b border-[color-mix(in_srgb,var(--ui-changed)_35%,transparent)] bg-[color-mix(in_srgb,var(--ui-changed)_10%,transparent)] px-3.5 py-1.5 text-xs">
+              <span className="font-medium text-[var(--ui-fg)]">
+                저장되지 않은 초안 미리보기 중
+              </span>
+              <span className="flex items-center gap-1.5">
+                <Button
+                  type="button"
+                  size="sm"
+                  disabled={saving}
+                  onClick={() => void saveFile()}
+                  className="h-6 px-2 text-[11px]"
+                >
+                  저장
+                </Button>
+                <Button
+                  type="button"
+                  variant="outline"
+                  size="sm"
+                  onClick={() => setViewMode('code')}
+                  className="h-6 px-2 text-[11px]"
+                >
+                  계속 편집
+                </Button>
+              </span>
+            </div>
+          ) : null}
+          <FilePreviewPane
+            repoPath={repoPath}
+            filePath={selectedPath}
+            fileContent={effectivePreviewContent ?? fileContent}
+            rawUrl={mcpMode ? mcpRawDataUrl : rawUrl}
+            onNotify={onNotify}
+            onOpenNativeTab={mcpMode ? handleOpenInNativeTab : undefined}
+            onOpenDiff={canShowDiff ? () => setViewMode('diff') : undefined}
+            findQuery={findOpen ? findQuery : ''}
+            findCaseSensitive={findCaseSensitive}
+            findActiveIndex={findActiveIndex}
+            onFindMatchCountChange={setReportedFindTotal}
+            focusFilterSignal={filterFocusSignal}
+          />
+        </div>
       ) : viewMode === 'diff' && canShowDiff ? (
-        <UnifiedDiffView
-          lines={diffLines}
-          find={
-            findOpen && findQuery
-              ? {
-                  query: findQuery,
-                  caseSensitive: findCaseSensitive,
-                  lineEntries: lineSearchData.lineEntries,
-                  activeIndex: resolvedFindIndex,
-                  setActiveRef: (el) => {
-                    if (el) activeFindMarkRef.current = el;
-                  },
+        previewKind === 'image' ? (
+          <VisualDiffView
+            repoPath={repoPath}
+            filePath={selectedPath}
+            basePath={fileContent.basePath || selectedPath}
+            baseRef={fileContent.baseRef || diffBase || 'HEAD'}
+            kind="image"
+            hasBaseRevision={Boolean(fileContent.hasBaseRevision)}
+            deleted={Boolean(fileContent.deleted)}
+            currentRawUrl={mcpMode ? mcpRawDataUrl : rawUrl}
+            currentSvgSource={null}
+            currentSize={fileContent.size}
+          />
+        ) : previewKind === 'svg' ? (
+          <div className="flex min-h-0 flex-1 flex-col overflow-hidden">
+            <div className="flex shrink-0 items-center justify-between gap-2 border-b border-[var(--ui-border)] bg-[var(--ui-subtle)] px-3.5 py-1.5 text-xs">
+              <div
+                role="group"
+                aria-label="SVG Diff 보기 방식"
+                className="inline-flex rounded-md border border-[var(--ui-border)] bg-[var(--ui-bg)] p-0.5 text-[11px]"
+              >
+                <button
+                  type="button"
+                  aria-pressed={svgDiffMode === 'visual'}
+                  onClick={() => setSvgDiffMode('visual')}
+                  className={`h-6 rounded px-2 transition-colors cursor-pointer ${
+                    svgDiffMode === 'visual'
+                      ? 'bg-[var(--ui-card)] font-medium text-[var(--ui-fg)] shadow-xs'
+                      : 'text-[var(--ui-muted)] hover:text-[var(--ui-fg)]'
+                  }`}
+                >
+                  시각 비교
+                </button>
+                <button
+                  type="button"
+                  aria-pressed={svgDiffMode === 'text'}
+                  onClick={() => setSvgDiffMode('text')}
+                  className={`h-6 rounded px-2 transition-colors cursor-pointer ${
+                    svgDiffMode === 'text'
+                      ? 'bg-[var(--ui-card)] font-medium text-[var(--ui-fg)] shadow-xs'
+                      : 'text-[var(--ui-muted)] hover:text-[var(--ui-fg)]'
+                  }`}
+                >
+                  텍스트 Diff
+                </button>
+              </div>
+            </div>
+            {svgDiffMode === 'visual' ? (
+              <VisualDiffView
+                repoPath={repoPath}
+                filePath={selectedPath}
+                basePath={fileContent.basePath || selectedPath}
+                baseRef={fileContent.baseRef || diffBase || 'HEAD'}
+                kind="svg"
+                hasBaseRevision={Boolean(fileContent.hasBaseRevision)}
+                deleted={Boolean(fileContent.deleted)}
+                currentRawUrl=""
+                currentSvgSource={draft ?? fileContent.content ?? null}
+                currentSize={fileContent.size}
+              />
+            ) : (
+              <UnifiedDiffView
+                lines={diffLines}
+                find={
+                  findOpen && findQuery
+                    ? {
+                        query: findQuery,
+                        caseSensitive: findCaseSensitive,
+                        lineEntries: lineSearchData.lineEntries,
+                        activeIndex: resolvedFindIndex,
+                        setActiveRef: (el) => {
+                          if (el) activeFindMarkRef.current = el;
+                        },
+                      }
+                    : null
                 }
-              : null
-          }
-        />
+              />
+            )}
+          </div>
+        ) : (
+          <UnifiedDiffView
+            lines={diffLines}
+            find={
+              findOpen && findQuery
+                ? {
+                    query: findQuery,
+                    caseSensitive: findCaseSensitive,
+                    lineEntries: lineSearchData.lineEntries,
+                    activeIndex: resolvedFindIndex,
+                    setActiveRef: (el) => {
+                      if (el) activeFindMarkRef.current = el;
+                    },
+                  }
+                : null
+            }
+          />
+        )
       ) : fileContent.tooLarge ? (
         <div className="p-4">
           <div className="space-y-3 rounded-md border border-dashed border-[var(--ui-border-strong)] p-5 text-center text-xs text-[var(--ui-muted)]">

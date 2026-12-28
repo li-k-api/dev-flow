@@ -1507,6 +1507,55 @@ export function createGitClient(runner = defaultGitRunner) {
     };
   }
 
+  /**
+   * Read raw file bytes at a specific git ref (`HEAD` or commit SHA); returns `null` when absent.
+   */
+  async function getFileAtRef(
+    repoPath,
+    relPath,
+    ref = 'HEAD',
+    { maxBytes = 4 * 1024 * 1024 } = {},
+  ) {
+    if (ref !== 'HEAD' && (typeof ref !== 'string' || !/^[0-9a-f]{7,40}$/i.test(ref))) {
+      throw Object.assign(new Error('Invalid git ref'), { status: 400 });
+    }
+    if (typeof relPath !== 'string' || !relPath.trim() || relPath.includes('\0')) {
+      throw Object.assign(new Error('Invalid relative path'), { status: 400 });
+    }
+    const cleanRel = relPath.replace(/\\/g, '/').replace(/^\/+/, '');
+    if (!cleanRel || cleanRel.split('/').includes('..')) {
+      throw Object.assign(new Error('Invalid relative path'), { status: 400 });
+    }
+
+    try {
+      const { stdout } = await runner('git', ['show', `${ref}:${cleanRel}`], {
+        cwd: repoPath,
+        timeout: 5000,
+        maxBuffer: maxBytes + 64 * 1024,
+        encoding: 'buffer',
+        env: { ...process.env, GIT_OPTIONAL_LOCKS: '0' },
+      });
+      const buf = Buffer.isBuffer(stdout) ? stdout : Buffer.from(String(stdout ?? ''), 'utf-8');
+      if (buf.byteLength > maxBytes) {
+        throw Object.assign(new Error('File exceeds inline preview size limit'), { status: 413 });
+      }
+      return buf;
+    } catch (err) {
+      if (err?.status === 413) throw err;
+      const stderr = Buffer.isBuffer(err?.stderr)
+        ? err.stderr.toString('utf-8')
+        : String(err?.stderr || err?.message || '');
+      if (
+        /exists on disk, but not in|does not exist in|bad object|unknown revision|invalid object name|path .* not in|no such ref/i.test(
+          stderr,
+        )
+      ) {
+        return null;
+      }
+      throw err;
+    }
+  }
+
   return {
     resolveGitRepo,
     discoverSubRepos,
@@ -1517,6 +1566,7 @@ export function createGitClient(runner = defaultGitRunner) {
     getFileWorkingTreeStatus,
     getFileDiff,
     getFileBlame,
+    getFileAtRef,
     compareFiles,
     getBranchChanges,
     getDiffBundle,

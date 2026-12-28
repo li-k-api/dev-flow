@@ -15,6 +15,7 @@ import { findMatchRanges, renderHighlightedText } from '@/components/DocumentFin
 import { Button } from '@/components/ui/button';
 import { Input } from '@/components/ui/input';
 import { resolveRelativeAssetPath } from '@/lib/asset-paths';
+import { handleMarkdownDiagramToggleClick, hydrateMarkdownDiagrams } from '@/lib/diagram-hydrate';
 import { copyAndNotify } from '@/lib/notify';
 import { handleMarkdownCodeCopyClick, useScopedSelectAll } from '@/lib/preview-interactions';
 import { fetchRawAsDataUrl, getUrlToken, isMcpAppMode } from '@/lib/sidecar';
@@ -36,6 +37,7 @@ interface FilePreviewPaneProps {
   rawUrl: string;
   onNotify: (msg: string, isError?: boolean) => void;
   onOpenNativeTab?: () => void;
+  onOpenDiff?: () => void;
   findQuery?: string;
   findCaseSensitive?: boolean;
   findActiveIndex?: number;
@@ -745,6 +747,7 @@ export function FilePreviewPane({
   rawUrl,
   onNotify,
   onOpenNativeTab,
+  onOpenDiff,
   findQuery = '',
   findCaseSensitive = false,
   findActiveIndex = 0,
@@ -756,7 +759,24 @@ export function FilePreviewPane({
   const mcpMode = isMcpAppMode();
   const markdownScrollRef = useRef<HTMLDivElement | null>(null);
   const markdownArticleRef = useRef<HTMLElement | null>(null);
+  const [diagramTheme, setDiagramTheme] = useState<'light' | 'dark'>(() =>
+    typeof document !== 'undefined' && document.documentElement.classList.contains('dark')
+      ? 'dark'
+      : 'light',
+  );
   useScopedSelectAll(markdownScrollRef, markdownArticleRef, kind === 'markdown');
+
+  useEffect(() => {
+    if (kind !== 'markdown' || typeof MutationObserver === 'undefined') return;
+    const syncTheme = () => {
+      const next = document.documentElement.classList.contains('dark') ? 'dark' : 'light';
+      setDiagramTheme(next);
+    };
+    syncTheme();
+    const obs = new MutationObserver(syncTheme);
+    obs.observe(document.documentElement, { attributes: true, attributeFilter: ['class'] });
+    return () => obs.disconnect();
+  }, [kind]);
 
   const markdownHtml = useMemo(() => {
     if (kind !== 'markdown' || fileContent.content == null) return '';
@@ -862,7 +882,23 @@ export function FilePreviewPane({
   useEffect(() => {
     const article = markdownArticleRef.current;
     if (kind !== 'markdown' || !article) return;
-    const onClick = (e: MouseEvent) => handleMarkdownCodeCopyClick(e, onNotify);
+    let cancelled = false;
+    void hydrateMarkdownDiagrams(article, {
+      theme: diagramTheme,
+      isCancelled: () => cancelled,
+    });
+    return () => {
+      cancelled = true;
+    };
+  }, [kind, markdownHtml, diagramTheme]);
+
+  useEffect(() => {
+    const article = markdownArticleRef.current;
+    if (kind !== 'markdown' || !article) return;
+    const onClick = (e: MouseEvent) => {
+      if (handleMarkdownDiagramToggleClick(e)) return;
+      handleMarkdownCodeCopyClick(e, onNotify);
+    };
     article.addEventListener('click', onClick);
     return () => article.removeEventListener('click', onClick);
   }, [kind, onNotify]);
@@ -973,13 +1009,20 @@ export function FilePreviewPane({
       );
     }
     return (
-      <div className="flex min-h-0 flex-1 flex-col items-center justify-center gap-2 overflow-auto bg-[var(--ui-subtle)] p-4">
+      <div className="flex min-h-0 flex-1 flex-col items-center justify-center gap-2.5 overflow-auto bg-[var(--ui-subtle)] p-4">
         <div className="rounded-md border border-[var(--ui-border)] bg-[repeating-conic-gradient(var(--ui-hover)_0%_25%,transparent_0%_50%)] bg-[length:16px_16px] p-2">
           <img src={rawUrl} alt={filePath} className="max-h-[70vh] max-w-full object-contain" />
         </div>
-        <span className="font-mono-code text-[11px] text-[var(--ui-muted)]">
-          {Math.max(1, Math.round(fileContent.size / 1024))} KB
-        </span>
+        <div className="flex items-center gap-2">
+          <span className="font-mono-code text-[11px] text-[var(--ui-muted)]">
+            {Math.max(1, Math.round(fileContent.size / 1024))} KB
+          </span>
+          {onOpenDiff && (fileContent.status || fileContent.diff) ? (
+            <Button type="button" variant="outline" size="sm" onClick={onOpenDiff}>
+              변경 전후 비교
+            </Button>
+          ) : null}
+        </div>
       </div>
     );
   }

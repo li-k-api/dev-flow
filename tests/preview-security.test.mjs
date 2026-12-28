@@ -179,6 +179,57 @@ describe('preview isolation', () => {
     }
   });
 
+  it('serves /api/files/raw-at-ref with token auth, invalid-ref/traversal guards, and SVG sandbox CSP', async () => {
+    const unauth = await fetch(
+      `${base}/api/files/raw-at-ref?repoPath=${encodeURIComponent(repoDir)}&path=logo.svg&ref=HEAD`,
+    );
+    assert.equal(unauth.status, 401);
+
+    const badRef = await fetch(
+      `${base}/api/files/raw-at-ref?repoPath=${encodeURIComponent(repoDir)}&path=logo.svg&ref=not-a-ref`,
+      { headers: { 'X-Sidecar-Token': token } },
+    );
+    assert.equal(badRef.status, 400);
+
+    const traversal = await fetch(
+      `${base}/api/files/raw-at-ref?repoPath=${encodeURIComponent(repoDir)}&path=../secret.txt&ref=HEAD`,
+      { headers: { 'X-Sidecar-Token': token } },
+    );
+    assert.equal(traversal.status, 403);
+
+    const refDataDir = mkdtempSync(join(tmpdir(), 'devflow-sec-ref-data-'));
+    const refServer = createSidecarServer({
+      port: 0,
+      token,
+      dataDir: refDataDir,
+      watchGit: false,
+      watchAgentEvents: false,
+      git: {
+        resolveGitRepo: async () => ({
+          isGitRepo: true,
+          repoPath: repoDir,
+          branch: 'main',
+          headSha: 'abcdef1234567890',
+          dirtyCount: 1,
+        }),
+        getFileAtRef: async () => Buffer.from('<svg xmlns="http://www.w3.org/2000/svg"></svg>'),
+      },
+    });
+    const refBase = `http://127.0.0.1:${(await refServer.start()).port}`;
+    try {
+      const svgAtRef = await fetch(
+        `${refBase}/api/files/raw-at-ref?repoPath=${encodeURIComponent(repoDir)}&path=logo.svg&ref=HEAD`,
+        { headers: { 'X-Sidecar-Token': token } },
+      );
+      assert.equal(svgAtRef.status, 200);
+      assert.match(svgAtRef.headers.get('content-security-policy') || '', /^sandbox/);
+      assert.equal(svgAtRef.headers.get('x-content-type-options'), 'nosniff');
+    } finally {
+      await refServer.stop();
+      rmSync(refDataDir, { recursive: true, force: true });
+    }
+  });
+
   it('starts sidecar and Vite together via scripts/dev.mjs and proxies /api requests', async () => {
     const getFreePort = () =>
       new Promise((resolve, reject) => {

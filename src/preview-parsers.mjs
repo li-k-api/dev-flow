@@ -127,12 +127,28 @@ const CODE_COPY_BUTTON_HTML =
   '</button>';
 
 function renderCodeBlockHtml(fenceLang, fenceLines) {
+  const normalizedLang = String(fenceLang || '').toLowerCase();
+  const codeText = escapeHtml(fenceLines.join('\n'));
+  if (normalizedLang === 'mermaid') {
+    return (
+      `<div class="md-code-block md-diagram-block" data-md-diagram="mermaid" data-md-diagram-view="diagram">` +
+      `<div class="md-code-header">` +
+      `<span class="md-code-lang">mermaid</span>` +
+      `<div class="md-diagram-actions">` +
+      `<button type="button" class="md-diagram-toggle-btn" data-md-diagram-toggle="true" aria-label="원문 보기" title="원문 코드와 전환">원문 보기</button>` +
+      `${CODE_COPY_BUTTON_HTML}` +
+      `</div>` +
+      `</div>` +
+      `<div class="md-diagram-stage" data-md-diagram-stage="true"></div>` +
+      `<div class="md-diagram-error" data-md-diagram-error="true" hidden></div>` +
+      `<pre class="md-diagram-source"><code>${codeText}</code></pre>` +
+      `</div>`
+    );
+  }
   const langHtml = fenceLang
     ? `<span class="md-code-lang">${escapeHtml(fenceLang)}</span>`
     : '<span class="md-code-lang" aria-hidden="true"></span>';
-  return `<div class="md-code-block"><div class="md-code-header">${langHtml}${CODE_COPY_BUTTON_HTML}</div><pre><code>${escapeHtml(
-    fenceLines.join('\n'),
-  )}</code></pre></div>`;
+  return `<div class="md-code-block"><div class="md-code-header">${langHtml}${CODE_COPY_BUTTON_HTML}</div><pre><code>${codeText}</code></pre></div>`;
 }
 
 function renderBlocks(rawMd, opts) {

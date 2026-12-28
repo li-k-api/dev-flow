@@ -74,6 +74,21 @@ describe('preview-parsers', () => {
     assert.match(html, /<pre><code>const a = 1;<\/code><\/pre>/);
   });
 
+  it('renders mermaid fenced code blocks with diagram stage, toggle, error slot, and escaped source', () => {
+    const md = ['```mermaid', 'flowchart LR', '  A["<script>x</script>"] --> B', '```'].join('\n');
+    const html = renderMarkdownToSafeHtml(md);
+
+    assert.match(html, /class="md-code-block md-diagram-block"/);
+    assert.match(html, /data-md-diagram="mermaid"/);
+    assert.match(html, /data-md-diagram-view="diagram"/);
+    assert.match(html, /data-md-diagram-toggle="true"/);
+    assert.match(html, /data-md-copy="true"/);
+    assert.match(html, /data-md-diagram-stage="true"/);
+    assert.match(html, /data-md-diagram-error="true" hidden/);
+    assert.ok(!html.includes('<script>x</script>'));
+    assert.ok(html.includes('&lt;script&gt;x&lt;/script&gt;'));
+  });
+
   it('supports breaks and unescapeNewlines options for GitHub issue bodies', () => {
     const singleNewlineMd = 'First line\nSecond line';
     assert.equal(renderMarkdownToSafeHtml(singleNewlineMd), '<p>First line Second line</p>');
