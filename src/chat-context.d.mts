@@ -47,3 +47,16 @@ export function buildPickedElementAttachment(input: {
   kind?: 'html' | 'svg';
   comment: string;
 }): ChatAttachment;
+export function buildDiffActionAttachment(input: {
+  kind: 'commit-draft' | 'review' | 'conflict-help';
+  bundle?: {
+    branch?: string | null;
+    resolvedMode?: string;
+    mode?: string;
+    files?: Array<unknown>;
+    totalAdditions?: number;
+    totalDeletions?: number;
+  } | null;
+  fileCount?: number;
+  prompt: string;
+}): ChatAttachment;

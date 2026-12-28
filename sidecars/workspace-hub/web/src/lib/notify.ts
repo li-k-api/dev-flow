@@ -4,9 +4,13 @@ import {
   type ChatAttachment,
   copyTextToClipboard,
   openInNativeFileTab,
+  sendMessageToCurrentChat,
+  startAgentConversation,
 } from '@/lib/sidecar';
 
 type Notify = (msg: string, isError?: boolean) => void;
+
+export type PromptDeliveryMode = 'chat' | 'attach' | 'new-chat';
 
 /** Copy text and show the standard success / failure notice. */
 export async function copyAndNotify(
@@ -41,6 +45,55 @@ export async function attachAndNotify(
   } catch (err) {
     onNotify(`컨텍스트 첨부 실패: ${err instanceof Error ? err.message : String(err)}`, true);
   }
+}
+
+/**
+ * Dispatch an AI prompt to the current chat, attach it as a context pill, or start a new
+ * conversation. Outside MCP App mode (e.g. local browser dev), gracefully falls back to
+ * clipboard copy via `attachAndNotify`.
+ */
+export async function dispatchPromptOrAttach({
+  delivery,
+  prompt,
+  attachment,
+  label,
+  onNotify,
+}: {
+  delivery: PromptDeliveryMode;
+  prompt: string;
+  attachment: ChatAttachment;
+  label: string;
+  onNotify: Notify;
+}): Promise<void> {
+  if (delivery === 'attach') {
+    await attachAndNotify(attachment, label, onNotify);
+    return;
+  }
+  if (delivery === 'new-chat') {
+    const res = await startAgentConversation(prompt);
+    if (res.ok) {
+      onNotify(`새 대화로 요청했습니다: ${label}`);
+      return;
+    }
+    const copied = await copyTextToClipboard(prompt);
+    onNotify(
+      copied
+        ? `${res.error || '새 대화 시작 실패'} · 클립보드에 복사했습니다.`
+        : res.error || '새 대화 시작 실패',
+      !copied,
+    );
+    return;
+  }
+  const res = await sendMessageToCurrentChat(prompt);
+  if (res.ok) {
+    onNotify(`현재 채팅에 요청했습니다: ${label}`);
+    return;
+  }
+  if (res.unsupported) {
+    await attachAndNotify(attachment, label, onNotify);
+    return;
+  }
+  onNotify(`채팅 전송 실패: ${res.error || '알 수 없는 오류'}`, true);
 }
 
 /**

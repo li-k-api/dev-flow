@@ -1280,4 +1280,73 @@ describe('git & github adapters', () => {
       rmSync(repoDir, { recursive: true, force: true });
     }
   });
+
+  it('builds bounded diff bundles for auto/staged/working/branch modes and respects excludeTests', async () => {
+    const repoDir = realpathSync(mkdtempSync(join(tmpdir(), 'git-diff-bundle-')));
+    const run = (args) =>
+      execFileSync('git', args, {
+        cwd: repoDir,
+        encoding: 'utf-8',
+        env: {
+          ...process.env,
+          GIT_AUTHOR_NAME: 'Tester',
+          GIT_AUTHOR_EMAIL: 'tester@example.com',
+          GIT_COMMITTER_NAME: 'Tester',
+          GIT_COMMITTER_EMAIL: 'tester@example.com',
+        },
+      }).trim();
+
+    try {
+      run(['init', '-b', 'main']);
+      writeFileSync(join(repoDir, 'app.js'), 'const a = 1;\n');
+      run(['add', '.']);
+      run(['commit', '-m', 'chore: init']);
+
+      run(['checkout', '-b', 'feat/#10-diff']);
+      writeFileSync(join(repoDir, 'committed.js'), 'export const x = 1;\n');
+      run(['add', '.']);
+      run(['commit', '-m', 'feat: committed change']);
+
+      // Staged edit + unstaged edit + untracked text + untracked binary + test + lockfile
+      writeFileSync(join(repoDir, 'app.js'), 'const a = 2;\n');
+      run(['add', 'app.js']);
+      writeFileSync(join(repoDir, 'package-lock.json'), '{"lockfileVersion":3}\n');
+      writeFileSync(join(repoDir, 'untracked.js'), 'export const y = 2;\n');
+      writeFileSync(join(repoDir, 'app.test.js'), 'test("ok", () => {});\n');
+      writeFileSync(join(repoDir, 'bin.dat'), Buffer.from([0x00, 0x01, 0x02, 0x03]));
+
+      const git = createGitClient();
+
+      // auto selects staged when staged changes exist
+      const autoBundle = await git.getDiffBundle(repoDir, { mode: 'auto' });
+      assert.equal(autoBundle.resolvedMode, 'staged');
+      assert.equal(autoBundle.branchIssueNumber, 10);
+      assert.equal(autoBundle.files.length, 1);
+      assert.equal(autoBundle.files[0].path, 'app.js');
+      assert.match(autoBundle.diffText, /\+const a = 2;/);
+
+      // working includes untracked text preview, skips lockfile & binary
+      const workingBundle = await git.getDiffBundle(repoDir, {
+        mode: 'working',
+        excludeTests: true,
+      });
+      assert.equal(workingBundle.resolvedMode, 'working');
+      assert.ok(!workingBundle.files.some((f) => f.path === 'app.test.js'));
+      assert.equal(
+        workingBundle.files.find((f) => f.path === 'package-lock.json')?.skippedReason,
+        '자동 생성/락파일 diff 생략',
+      );
+      assert.equal(workingBundle.files.find((f) => f.path === 'bin.dat')?.isBinary, true);
+      assert.match(workingBundle.diffText, /\+export const y = 2;/);
+
+      // branch mode includes committed.js too
+      const branchBundle = await git.getDiffBundle(repoDir, { mode: 'branch', excludeTests: true });
+      assert.equal(branchBundle.resolvedMode, 'branch');
+      assert.equal(branchBundle.baseRef, 'main');
+      assert.ok(branchBundle.files.some((f) => f.path === 'committed.js'));
+      assert.match(branchBundle.diffText, /\+export const x = 1;/);
+    } finally {
+      rmSync(repoDir, { recursive: true, force: true });
+    }
+  });
 });

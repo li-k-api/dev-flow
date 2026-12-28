@@ -137,4 +137,98 @@ export function registerGitRoutes(router, ctx) {
     sendJson(res, 200, { commit });
     return;
   });
+
+  // Bounded diff bundle for AI commit draft / code review prompts.
+  router.add('GET', '/api/git/diff-bundle', async ({ res, url }) => {
+    const rootReal = resolveWorkspaceRoot(url.searchParams.get('repoPath'));
+    const rawSubRepo = url.searchParams.get('subRepo')?.trim() || '';
+    const subRepoFilter = rawSubRepo ? normalizeRelPath(rawSubRepo) : '';
+    const rawMode = url.searchParams.get('mode')?.trim() || 'auto';
+    const mode =
+      rawMode === 'staged' || rawMode === 'working' || rawMode === 'branch' || rawMode === 'auto'
+        ? rawMode
+        : 'auto';
+    const excludeTests = url.searchParams.get('excludeTests') === '1';
+    const rawMaxBytes = url.searchParams.get('maxBytes');
+    const parsedMaxBytes = rawMaxBytes ? Number(rawMaxBytes) : 32000;
+    const maxTotalBytes = Number.isFinite(parsedMaxBytes)
+      ? Math.max(4000, Math.min(Math.trunc(parsedMaxBytes), 64000))
+      : 32000;
+
+    const { git: gitInfo } = await resolveRepoContext(rootReal, {
+      includeStatus: false,
+      includeMerge: false,
+    });
+
+    let targetRepoPath = null;
+    if (gitInfo.isGitRepo && gitInfo.repoPath) {
+      targetRepoPath = gitInfo.repoPath;
+    } else if (
+      gitInfo.isMultiRepo &&
+      Array.isArray(gitInfo.subRepos) &&
+      gitInfo.subRepos.length > 0
+    ) {
+      if (subRepoFilter) {
+        const matched = gitInfo.subRepos.find(
+          (sr) => normalizeRelPath(sr.relPath) === subRepoFilter,
+        );
+        if (!matched) {
+          sendJson(res, 400, { error: 'Invalid subRepo' });
+          return;
+        }
+        targetRepoPath = matched.repoPath;
+      } else {
+        const dirtySubs = [];
+        for (const sr of gitInfo.subRepos) {
+          let isDirty = (sr.dirtyCount ?? 0) > 0;
+          if (typeof git.getWorkingTreeStatus === 'function') {
+            const st = await git.getWorkingTreeStatus(sr.repoPath).catch(() => null);
+            if (st?.files) isDirty = st.files.length > 0;
+          }
+          if (isDirty) dirtySubs.push(sr);
+        }
+        if (dirtySubs.length === 1) {
+          targetRepoPath = dirtySubs[0].repoPath;
+        } else if (dirtySubs.length > 1) {
+          sendJson(res, 400, {
+            error:
+              '변경된 하위 저장소가 여러 개입니다. 상단에서 하위 저장소 필터를 먼저 선택해 주세요.',
+          });
+          return;
+        } else {
+          targetRepoPath = gitInfo.subRepos[0].repoPath;
+        }
+      }
+    } else {
+      sendJson(res, 400, { error: 'Not a git repository' });
+      return;
+    }
+
+    if (typeof git.getDiffBundle !== 'function') {
+      sendJson(res, 200, {
+        repoPath: targetRepoPath,
+        branch: gitInfo.branch ?? null,
+        branchIssueNumber: null,
+        mode,
+        resolvedMode: mode === 'auto' ? 'working' : mode,
+        baseRef: null,
+        counts: { total: 0, staged: 0, unstaged: 0, untracked: 0 },
+        files: [],
+        diffText: '',
+        includedDiffCount: 0,
+        omittedDiffFiles: [],
+        truncated: false,
+        totalAdditions: 0,
+        totalDeletions: 0,
+      });
+      return;
+    }
+
+    const bundle = await git.getDiffBundle(targetRepoPath, {
+      mode,
+      excludeTests,
+      maxTotalBytes,
+    });
+    sendJson(res, 200, bundle);
+  });
 }

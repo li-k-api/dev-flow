@@ -325,6 +325,38 @@ export async function openInNativeFileTab(
   }
 }
 
+export async function sendMessageToCurrentChat(
+  prompt: string,
+): Promise<{ ok: boolean; unsupported?: boolean; error?: string }> {
+  if (!mcpConnected || !mcpApp) {
+    return {
+      ok: false,
+      unsupported: true,
+      error: 'Antigravity MCP App 환경에서만 현재 채팅에 바로 요청할 수 있습니다.',
+    };
+  }
+  const caps = mcpApp.getHostCapabilities();
+  if (!caps?.message) {
+    return {
+      ok: false,
+      unsupported: true,
+      error: '현재 호스트 뷰에서는 채팅 메시지를 바로 전송할 수 없습니다.',
+    };
+  }
+  try {
+    const res = await mcpApp.sendMessage({
+      role: 'user',
+      content: [{ type: 'text', text: prompt }],
+    } as Parameters<App['sendMessage']>[0]);
+    if (res?.isError) {
+      return { ok: false, error: '현재 채팅으로 메시지를 전송하지 못했습니다.' };
+    }
+    return { ok: true };
+  } catch (err) {
+    return { ok: false, error: err instanceof Error ? err.message : String(err) };
+  }
+}
+
 export async function startAgentConversation(
   prompt: string,
 ): Promise<{ ok: boolean; error?: string }> {

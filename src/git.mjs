@@ -1,9 +1,11 @@
 import { execFile } from 'node:child_process';
-import { existsSync, realpathSync } from 'node:fs';
+import { closeSync, existsSync, openSync, readSync, realpathSync } from 'node:fs';
 import { readdir } from 'node:fs/promises';
 import { join, resolve } from 'node:path';
 import { promisify } from 'node:util';
-import { buildIssueGitIndex } from './issue-links.mjs';
+import { isGeneratedOrLockPath, truncateDiffBundle } from './diff-bundle.mjs';
+import { isTestPath } from './file-changes.mjs';
+import { buildIssueGitIndex, extractIssueNumberFromBranch } from './issue-links.mjs';
 
 const execFileAsync = promisify(execFile);
 const COMMIT_SHA_RE = /^[0-9a-f]{4,40}$/i;
@@ -1124,6 +1126,149 @@ export function createGitClient(runner = defaultGitRunner) {
     return subRepos;
   }
 
+  /**
+   * Collect a bounded diff bundle for AI commit draft or code review prompts.
+   */
+  async function getDiffBundle(
+    repoPath,
+    { mode = 'auto', excludeTests = false, maxFileBytes = 6000, maxTotalBytes = 32000 } = {},
+  ) {
+    const safeMode =
+      mode === 'staged' || mode === 'working' || mode === 'branch' || mode === 'auto'
+        ? mode
+        : 'auto';
+
+    function synthesizeUntrackedPreview(relPath) {
+      const fullPath = join(repoPath, relPath);
+      if (!existsSync(fullPath)) return { diff: '', isBinary: false };
+      let fd;
+      try {
+        fd = openSync(fullPath, 'r');
+        const probeSize = Math.max(1024, Math.min(maxFileBytes + 512, 65536));
+        const buf = Buffer.alloc(probeSize);
+        const bytesRead = readSync(fd, buf, 0, probeSize, 0);
+        const slice = buf.subarray(0, bytesRead);
+        if (slice.subarray(0, Math.min(bytesRead, 8192)).includes(0)) {
+          return { diff: '', isBinary: true };
+        }
+        const text = slice.toString('utf-8');
+        const lines = text === '' ? [] : text.split(/\r?\n/);
+        const diff = [
+          '--- /dev/null',
+          `+++ b/${relPath}`,
+          `@@ -0,0 +1,${lines.length} @@`,
+          ...lines.map((l) => `+${l}`),
+        ].join('\n');
+        return { diff, isBinary: false };
+      } catch {
+        return { diff: '', isBinary: false };
+      } finally {
+        if (fd !== undefined) {
+          try {
+            closeSync(fd);
+          } catch {
+            // Ignore close errors
+          }
+        }
+      }
+    }
+
+    const branch = await runGitOrNull(repoPath, ['rev-parse', '--abbrev-ref', 'HEAD']);
+    const branchIssueNumber = extractIssueNumberFromBranch(branch);
+
+    let resolvedMode = safeMode;
+    let baseRef = null;
+    let targetFiles = [];
+    let counts = { total: 0, staged: 0, unstaged: 0, untracked: 0 };
+    let diffBase = null;
+
+    if (safeMode === 'branch') {
+      const bc = await getBranchChanges(repoPath);
+      baseRef = bc.baseRef;
+      diffBase = bc.mergeBase;
+      const allBranchFiles = bc.files || [];
+      counts = {
+        total: allBranchFiles.length,
+        staged: allBranchFiles.filter((f) => f.staged).length,
+        unstaged: allBranchFiles.filter((f) => f.unstaged).length,
+        untracked: allBranchFiles.filter((f) => f.status === '?').length,
+      };
+      targetFiles = excludeTests
+        ? allBranchFiles.filter((f) => !isTestPath(f.path))
+        : allBranchFiles;
+    } else {
+      const working = await getWorkingTreeStatus(repoPath);
+      const allWorking = working.files || [];
+      counts = {
+        total: allWorking.length,
+        staged: allWorking.filter((f) => f.staged).length,
+        unstaged: allWorking.filter((f) => f.unstaged).length,
+        untracked: allWorking.filter((f) => f.status === '?').length,
+      };
+      resolvedMode = safeMode === 'auto' ? (counts.staged > 0 ? 'staged' : 'working') : safeMode;
+      const filteredByMode =
+        resolvedMode === 'staged' ? allWorking.filter((f) => f.staged) : allWorking;
+      targetFiles = excludeTests
+        ? filteredByMode.filter((f) => !isTestPath(f.path))
+        : filteredByMode;
+    }
+
+    const entries = await Promise.all(
+      targetFiles.map(async (f) => {
+        if (isGeneratedOrLockPath(f.path)) {
+          return {
+            ...f,
+            diff: '',
+            isBinary: false,
+            skippedReason: '자동 생성/락파일 diff 생략',
+          };
+        }
+        if (resolvedMode === 'branch') {
+          if (f.status === '?') {
+            const preview = synthesizeUntrackedPreview(f.path);
+            return { ...f, ...preview };
+          }
+          const diff = diffBase
+            ? await getFileDiff(repoPath, f.path, { base: diffBase }).catch(() => '')
+            : '';
+          return { ...f, diff, isBinary: f.additions === null && f.deletions === null && !diff };
+        }
+        if (resolvedMode === 'staged') {
+          const diff = await runGitRaw(repoPath, ['diff', '--cached', '-M', '--', f.path]).catch(
+            () => '',
+          );
+          return {
+            ...f,
+            diff: diff.trimEnd(),
+            isBinary: f.additions === null && f.deletions === null && !diff.trim(),
+          };
+        }
+        if (f.status === '?') {
+          const preview = synthesizeUntrackedPreview(f.path);
+          return { ...f, ...preview };
+        }
+        const diff = await getFileDiff(repoPath, f.path).catch(() => '');
+        return {
+          ...f,
+          diff,
+          isBinary: f.additions === null && f.deletions === null && !diff.trim(),
+        };
+      }),
+    );
+
+    const bundled = truncateDiffBundle(entries, { maxFileBytes, maxTotalBytes });
+    return {
+      repoPath,
+      branch,
+      branchIssueNumber,
+      mode: safeMode,
+      resolvedMode,
+      baseRef,
+      counts,
+      ...bundled,
+    };
+  }
+
   return {
     resolveGitRepo,
     discoverSubRepos,
@@ -1135,6 +1280,7 @@ export function createGitClient(runner = defaultGitRunner) {
     getFileDiff,
     compareFiles,
     getBranchChanges,
+    getDiffBundle,
   };
 }
 

@@ -257,6 +257,44 @@ export interface BranchChangesResponse {
   bases: BranchChangesBase[];
 }
 
+export type DiffBundleMode = 'auto' | 'staged' | 'working' | 'branch';
+
+export interface DiffBundleFileEntry {
+  path: string;
+  oldPath?: string | null;
+  status: FileGitStatus;
+  staged: boolean;
+  unstaged: boolean;
+  additions: number | null;
+  deletions: number | null;
+  isBinary: boolean;
+  skippedReason: string | null;
+  truncated: boolean;
+}
+
+/** GET /api/git/diff-bundle */
+export interface DiffBundleResponse {
+  repoPath: string;
+  branch: string | null;
+  branchIssueNumber: number | null;
+  mode: DiffBundleMode;
+  resolvedMode: 'staged' | 'working' | 'branch';
+  baseRef: string | null;
+  counts: {
+    total: number;
+    staged: number;
+    unstaged: number;
+    untracked: number;
+  };
+  files: DiffBundleFileEntry[];
+  diffText: string;
+  includedDiffCount: number;
+  omittedDiffFiles: Array<{ path: string; reason: string }>;
+  truncated: boolean;
+  totalAdditions: number;
+  totalDeletions: number;
+}
+
 /** POST /api/files/create */
 export interface FileCreateResponse {
   ok: boolean;

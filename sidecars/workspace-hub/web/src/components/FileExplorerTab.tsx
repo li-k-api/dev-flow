@@ -8,11 +8,13 @@ import {
   FlaskConicalOff,
   Folder,
   FolderPlus,
+  GitCommitHorizontal,
   GitCompare,
   GitPullRequest,
   Loader2,
   RefreshCw,
   Search,
+  Sparkles,
 } from 'lucide-react';
 import {
   type MouseEvent as ReactMouseEvent,
@@ -24,16 +26,21 @@ import {
 } from 'react';
 import { Button } from '@/components/ui/button';
 import { Input } from '@/components/ui/input';
+import { dispatchPromptOrAttach, type PromptDeliveryMode } from '@/lib/notify';
 import { apiFetch, isMcpAppMode } from '@/lib/sidecar';
+import { useDismiss } from '@/lib/use-dismiss';
 import { useScrollMemory } from '@/lib/use-scroll-memory';
 import type {
   BranchChangesResponse,
   ChangedFileSummary,
+  DiffBundleResponse,
   FileCreateResponse,
   FileSearchResponse,
   FileSearchResult,
   FileTreeResponse,
 } from '@/types';
+import { buildDiffActionAttachment } from '../../../../../src/chat-context.mjs';
+import { buildCommitDraftPrompt, buildDiffReviewPrompt } from '../../../../../src/diff-bundle.mjs';
 import {
   isTestPath,
   partitionSearchResults,
@@ -91,6 +98,23 @@ type ChangeScope = 'working' | 'pr';
 
 const CHANGE_SCOPE_KEY = 'devflow.files.changeScope';
 const HIDE_TESTS_KEY = 'devflow.files.hideTests';
+const AI_DELIVERY_KEY = 'devflow.files.aiDelivery';
+
+const DELIVERY_MODE_OPTIONS: Array<{
+  value: PromptDeliveryMode;
+  shortLabel: string;
+  label: string;
+}> = [
+  { value: 'chat', shortLabel: '채팅 요청', label: '현재 채팅에 바로 요청' },
+  { value: 'attach', shortLabel: '알약 첨부', label: '컨텍스트 알약으로 첨부' },
+  { value: 'new-chat', shortLabel: '새 대화', label: '새 대화로 요청' },
+];
+
+function readStoredDeliveryMode(): PromptDeliveryMode {
+  const raw = readStoredPref(AI_DELIVERY_KEY);
+  if (raw === 'attach' || raw === 'new-chat' || raw === 'chat') return raw;
+  return 'chat';
+}
 
 function readStoredPref(key: string): string | null {
   try {
@@ -138,6 +162,13 @@ export function FileExplorerTab({
   const [branchLoading, setBranchLoading] = useState(false);
   const [branchError, setBranchError] = useState<string | null>(null);
   const [newEntry, setNewEntry] = useState<NewEntryRequest | null>(null);
+  const [aiActionLoading, setAiActionLoading] = useState<'commit-draft' | 'review' | null>(null);
+  const [aiDeliveryMode, setAiDeliveryMode] = useState<PromptDeliveryMode>(readStoredDeliveryMode);
+  const [aiDiffScope, setAiDiffScope] = useState<'staged' | 'working'>('staged');
+  const [deliveryMenuOpen, setDeliveryMenuOpen] = useState(false);
+
+  const deliveryMenuRef = useRef<HTMLDivElement | null>(null);
+  useDismiss(deliveryMenuOpen, deliveryMenuRef, () => setDeliveryMenuOpen(false));
 
   const dirRefs = useRef<Map<string, HTMLButtonElement>>(new Map());
   const fileRefs = useRef<Map<string, HTMLButtonElement>>(new Map());
@@ -316,6 +347,68 @@ export function FileExplorerTab({
   const changedSummary = useMemo(
     () => summarizeChangedFiles(visibleChangedFiles),
     [visibleChangedFiles],
+  );
+
+  const stagedVisibleCount = changedSummary.stagedCount;
+  const hasBothStagedAndUnstaged =
+    changeScope === 'working' &&
+    stagedVisibleCount > 0 &&
+    visibleChangedFiles.some((f) => f.unstaged || f.status === '?');
+
+  const selectAiDeliveryMode = useCallback((next: PromptDeliveryMode) => {
+    setAiDeliveryMode(next);
+    setDeliveryMenuOpen(false);
+    writeStoredPref(AI_DELIVERY_KEY, next);
+  }, []);
+
+  const runChangedFilesAiAction = useCallback(
+    async (kind: 'commit-draft' | 'review') => {
+      if (!repoPath || aiActionLoading) return;
+      setAiActionLoading(kind);
+      try {
+        const mode =
+          changeScope === 'pr' ? 'branch' : hasBothStagedAndUnstaged ? aiDiffScope : 'auto';
+        const qs = new URLSearchParams({
+          repoPath,
+          mode,
+          excludeTests: hideTests ? '1' : '0',
+        });
+        if (activeChangedRepoFilter) qs.set('subRepo', activeChangedRepoFilter);
+        const bundle = await apiFetch<DiffBundleResponse>(`/api/git/diff-bundle?${qs.toString()}`);
+        if (!bundle.files || bundle.files.length === 0) {
+          onNotify('분석할 변경 파일이 없습니다.', true);
+          return;
+        }
+        const prompt =
+          kind === 'commit-draft' ? buildCommitDraftPrompt(bundle) : buildDiffReviewPrompt(bundle);
+        const attachment = buildDiffActionAttachment({ kind, bundle, prompt });
+        await dispatchPromptOrAttach({
+          delivery: aiDeliveryMode,
+          prompt,
+          attachment,
+          label: attachment.label || (kind === 'commit-draft' ? '커밋 초안' : 'AI 리뷰'),
+          onNotify,
+        });
+      } catch (err) {
+        onNotify(
+          `${kind === 'commit-draft' ? '커밋 초안' : 'AI 리뷰'} 준비 실패: ${err instanceof Error ? err.message : String(err)}`,
+          true,
+        );
+      } finally {
+        setAiActionLoading(null);
+      }
+    },
+    [
+      repoPath,
+      aiActionLoading,
+      changeScope,
+      hasBothStagedAndUnstaged,
+      aiDiffScope,
+      hideTests,
+      activeChangedRepoFilter,
+      aiDeliveryMode,
+      onNotify,
+    ],
   );
 
   const searchPartition = useMemo(
@@ -879,6 +972,116 @@ export function FileExplorerTab({
                             </button>
                           );
                         })}
+                      </div>
+                    ) : null}
+                    {visibleChangedFiles.length > 0 &&
+                    (treeData?.isGitRepo || treeData?.isMultiRepo) ? (
+                      <div className="flex flex-wrap items-center justify-between gap-1.5 border-b border-[var(--ui-border)] bg-[var(--ui-subtle)] px-3.5 py-1.5 text-[11px]">
+                        <div className="flex flex-wrap items-center gap-1">
+                          <Button
+                            type="button"
+                            variant="secondary"
+                            size="sm"
+                            disabled={aiActionLoading !== null}
+                            onClick={() => void runChangedFilesAiAction('commit-draft')}
+                            className="h-6 px-2 text-[11px]"
+                            title="저장소 규칙에 맞는 한국어 커밋 메시지 초안을 요청합니다"
+                          >
+                            {aiActionLoading === 'commit-draft' ? (
+                              <Loader2 className="h-3 w-3 animate-spin" />
+                            ) : (
+                              <GitCommitHorizontal className="h-3 w-3 text-[var(--ui-primary)]" />
+                            )}
+                            커밋 초안
+                          </Button>
+                          <Button
+                            type="button"
+                            variant="secondary"
+                            size="sm"
+                            disabled={aiActionLoading !== null}
+                            onClick={() => void runChangedFilesAiAction('review')}
+                            className="h-6 px-2 text-[11px]"
+                            title="변경된 파일 기준으로 AI 코드 리뷰를 요청합니다"
+                          >
+                            {aiActionLoading === 'review' ? (
+                              <Loader2 className="h-3 w-3 animate-spin" />
+                            ) : (
+                              <Sparkles className="h-3 w-3 text-[var(--ui-primary)]" />
+                            )}
+                            AI 리뷰
+                          </Button>
+
+                          <div ref={deliveryMenuRef} className="relative">
+                            <button
+                              type="button"
+                              aria-expanded={deliveryMenuOpen}
+                              aria-haspopup="menu"
+                              onClick={() => setDeliveryMenuOpen((prev) => !prev)}
+                              className="inline-flex h-6 items-center gap-0.5 rounded border border-[var(--ui-border)] bg-transparent px-1.5 text-[11px] text-[var(--ui-muted)] transition-colors hover:bg-[var(--ui-hover)] hover:text-[var(--ui-fg)] cursor-pointer"
+                            >
+                              {DELIVERY_MODE_OPTIONS.find((o) => o.value === aiDeliveryMode)
+                                ?.shortLabel ?? '채팅 요청'}
+                              <ChevronDown className="h-3 w-3" />
+                            </button>
+                            {deliveryMenuOpen ? (
+                              <div
+                                role="menu"
+                                aria-label="전달 방식 선택"
+                                className="absolute left-0 top-full z-30 mt-1 w-44 rounded-md border border-[var(--ui-border-strong)] bg-[var(--ui-card)] p-1 shadow-lg"
+                              >
+                                {DELIVERY_MODE_OPTIONS.map((opt) => (
+                                  <button
+                                    key={opt.value}
+                                    type="button"
+                                    role="menuitemradio"
+                                    aria-checked={aiDeliveryMode === opt.value}
+                                    onClick={() => selectAiDeliveryMode(opt.value)}
+                                    className={`flex w-full items-center rounded px-2 py-1.5 text-left text-[11.5px] transition-colors cursor-pointer ${
+                                      aiDeliveryMode === opt.value
+                                        ? 'bg-[var(--ui-accent-soft)] font-medium text-[var(--ui-primary)]'
+                                        : 'text-[var(--ui-fg)] hover:bg-[var(--ui-hover)]'
+                                    }`}
+                                  >
+                                    {opt.label}
+                                  </button>
+                                ))}
+                              </div>
+                            ) : null}
+                          </div>
+                        </div>
+
+                        {hasBothStagedAndUnstaged ? (
+                          <div
+                            role="group"
+                            aria-label="AI 분석 대상 범위"
+                            className="inline-flex items-center rounded border border-[var(--ui-border)] bg-[var(--ui-bg)] p-0.5"
+                          >
+                            <button
+                              type="button"
+                              aria-pressed={aiDiffScope === 'staged'}
+                              onClick={() => setAiDiffScope('staged')}
+                              className={`rounded px-1.5 py-0.5 text-[10.5px] transition-colors cursor-pointer ${
+                                aiDiffScope === 'staged'
+                                  ? 'bg-[var(--ui-card)] font-medium text-[var(--ui-fg)] shadow-xs'
+                                  : 'text-[var(--ui-muted)] hover:text-[var(--ui-fg)]'
+                              }`}
+                            >
+                              Staged만 ({stagedVisibleCount})
+                            </button>
+                            <button
+                              type="button"
+                              aria-pressed={aiDiffScope === 'working'}
+                              onClick={() => setAiDiffScope('working')}
+                              className={`rounded px-1.5 py-0.5 text-[10.5px] transition-colors cursor-pointer ${
+                                aiDiffScope === 'working'
+                                  ? 'bg-[var(--ui-card)] font-medium text-[var(--ui-fg)] shadow-xs'
+                                  : 'text-[var(--ui-muted)] hover:text-[var(--ui-fg)]'
+                              }`}
+                            >
+                              전체 ({visibleChangedFiles.length})
+                            </button>
+                          </div>
+                        ) : null}
                       </div>
                     ) : null}
                     <ul

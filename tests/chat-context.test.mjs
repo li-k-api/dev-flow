@@ -3,6 +3,7 @@ import { describe, it } from 'node:test';
 import {
   ANTIGRAVITY_UI_META_KEY,
   buildCodeSelectionAttachment,
+  buildDiffActionAttachment,
   buildFileAttachment,
   buildModelContextBlocks,
   buildPickedElementAttachment,
@@ -116,6 +117,31 @@ describe('chat-context helpers', () => {
     assert.equal(formatSelectionGroupLabel([{ type: 'file' }, { type: 'file' }]), '파일 2개');
     assert.equal(formatSelectionGroupLabel([{ type: 'dir' }, { type: 'dir' }]), '폴더 2개');
     assert.equal(formatSelectionGroupLabel([{ type: 'file' }, { type: 'dir' }]), '파일·폴더 2개');
+  });
+
+  it('builds diff action attachments for commit drafts, reviews, and conflict help', () => {
+    const commitAtt = buildDiffActionAttachment({
+      kind: 'commit-draft',
+      bundle: {
+        branch: 'feat/#10-diff',
+        resolvedMode: 'staged',
+        files: [{}, {}],
+        totalAdditions: 12,
+        totalDeletions: 3,
+      },
+      prompt: 'PROMPT',
+    });
+    assert.equal(commitAtt.comment, 'PROMPT');
+    assert.equal(commitAtt.label, '커밋 초안 · 파일 2개 (Staged)');
+    assert.equal(commitAtt.description, '커밋 초안 · feat/#10-diff · 파일 2개 · +12 / -3');
+
+    const conflictAtt = buildDiffActionAttachment({
+      kind: 'conflict-help',
+      fileCount: 3,
+      prompt: 'CONFLICT',
+    });
+    assert.equal(conflictAtt.label, '충돌 해결 · 파일 3개');
+    assert.equal(conflictAtt.description, '충돌 해결 · 파일 3개');
   });
 });
 

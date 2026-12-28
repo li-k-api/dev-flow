@@ -152,3 +152,49 @@ export function buildPickedElementAttachment({
     description: `${kindLabel} · ${fullPath}:${lineRange}${selector ? ` (${selector})` : ''}`,
   };
 }
+
+/**
+ * Build a chat attachment descriptor for AI diff actions (commit draft, code review, conflict help).
+ *
+ * @param {{
+ *   kind: 'commit-draft' | 'review' | 'conflict-help',
+ *   bundle?: {
+ *     branch?: string | null,
+ *     resolvedMode?: string,
+ *     mode?: string,
+ *     files?: Array<unknown>,
+ *     totalAdditions?: number,
+ *     totalDeletions?: number,
+ *   } | null,
+ *   fileCount?: number,
+ *   prompt: string,
+ * }} input
+ */
+export function buildDiffActionAttachment({ kind, bundle = null, fileCount, prompt }) {
+  const count =
+    typeof fileCount === 'number'
+      ? fileCount
+      : Array.isArray(bundle?.files)
+        ? bundle.files.length
+        : 0;
+  const resolvedMode = bundle?.resolvedMode || bundle?.mode || '';
+  const modeTag =
+    resolvedMode === 'staged' ? ' (Staged)' : resolvedMode === 'branch' ? ' (PR 전체)' : '';
+
+  const actionLabel =
+    kind === 'commit-draft' ? '커밋 초안' : kind === 'review' ? 'AI 리뷰' : '충돌 해결';
+  const label = `${actionLabel} · 파일 ${count}개${modeTag}`;
+
+  const descParts = [actionLabel];
+  if (bundle?.branch) descParts.push(bundle.branch);
+  descParts.push(`파일 ${count}개`);
+  if (typeof bundle?.totalAdditions === 'number' && typeof bundle?.totalDeletions === 'number') {
+    descParts.push(`+${bundle.totalAdditions} / -${bundle.totalDeletions}`);
+  }
+
+  return {
+    comment: prompt,
+    label,
+    description: descParts.join(' · '),
+  };
+}

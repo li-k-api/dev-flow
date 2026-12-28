@@ -3081,4 +3081,85 @@ describe('sidecar HTTP + SSE server', () => {
     assert.equal(badBranchRes.status, 400);
     assert.deepEqual(await badBranchRes.json(), { error: 'Invalid branch' });
   });
+
+  it('serves /api/git/diff-bundle for single repo and guards ambiguous multi-repo workspaces', async () => {
+    const mrDataDir = mkdtempSync(join(tmpdir(), 'sidecar-bundle-data-'));
+    const mrRoot = realpathSync(mkdtempSync(join(tmpdir(), 'sidecar-bundle-root-')));
+    const subA = join(mrRoot, 'sub-a');
+    const subB = join(mrRoot, 'sub-b');
+    mkdirSync(subA, { recursive: true });
+    mkdirSync(subB, { recursive: true });
+
+    const seenTargets = [];
+    const mrServer = createSidecarServer({
+      port: 0,
+      token,
+      dataDir: mrDataDir,
+      watchGit: false,
+      watchAgentEvents: false,
+      git: {
+        resolveGitRepo: async () => ({ isGitRepo: false, repoPath: mrRoot }),
+        discoverSubRepos: async () => [
+          { name: 'sub-a', relPath: 'sub-a', repoPath: subA, branch: 'main', dirtyCount: 1 },
+          { name: 'sub-b', relPath: 'sub-b', repoPath: subB, branch: 'main', dirtyCount: 2 },
+        ],
+        getWorkingTreeStatus: async () => ({ files: [{ path: 'x.js', status: 'M' }] }),
+        getDiffBundle: async (targetPath, opts) => {
+          seenTargets.push({ targetPath, opts });
+          return {
+            repoPath: targetPath,
+            branch: 'main',
+            branchIssueNumber: null,
+            mode: opts.mode,
+            resolvedMode: 'working',
+            baseRef: null,
+            counts: { total: 1, staged: 0, unstaged: 1, untracked: 0 },
+            files: [{ path: 'x.js', status: 'M', additions: 1, deletions: 0 }],
+            diffText: '+x',
+            includedDiffCount: 1,
+            omittedDiffFiles: [],
+            truncated: false,
+            totalAdditions: 1,
+            totalDeletions: 0,
+          };
+        },
+      },
+    });
+    const mrPort = (await mrServer.start()).port;
+    const mrBase = `http://127.0.0.1:${mrPort}`;
+    const headers = { 'X-Sidecar-Token': token };
+
+    try {
+      // Ambiguous multi-repo without subRepo returns 400
+      const ambRes = await fetch(
+        `${mrBase}/api/git/diff-bundle?repoPath=${encodeURIComponent(mrRoot)}`,
+        { headers },
+      );
+      assert.equal(ambRes.status, 400);
+      assert.match((await ambRes.json()).error, /하위 저장소/);
+
+      // Invalid subRepo returns 400
+      const badSubRes = await fetch(
+        `${mrBase}/api/git/diff-bundle?repoPath=${encodeURIComponent(mrRoot)}&subRepo=nope`,
+        { headers },
+      );
+      assert.equal(badSubRes.status, 400);
+
+      // Explicit subRepo succeeds
+      const okRes = await fetch(
+        `${mrBase}/api/git/diff-bundle?repoPath=${encodeURIComponent(mrRoot)}&subRepo=sub-b&mode=working&excludeTests=1`,
+        { headers },
+      );
+      assert.equal(okRes.status, 200);
+      const okJson = await okRes.json();
+      assert.equal(okJson.repoPath, subB);
+      assert.equal(seenTargets.length, 1);
+      assert.equal(seenTargets[0].targetPath, subB);
+      assert.equal(seenTargets[0].opts.excludeTests, true);
+    } finally {
+      await mrServer.stop();
+      rmSync(mrDataDir, { recursive: true, force: true });
+      rmSync(mrRoot, { recursive: true, force: true });
+    }
+  });
 });
