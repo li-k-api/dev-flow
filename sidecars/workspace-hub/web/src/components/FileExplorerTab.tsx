@@ -74,6 +74,9 @@ interface FileExplorerTabProps {
   isActive?: boolean;
   stashCount?: number;
   gitBranch?: string | null;
+  canJumpToIssue?: boolean;
+  onJumpToIssue?: (issueNumber: number, targetSubRepoPath?: string | null) => void;
+  onJumpToCommit?: (sha: string, targetSubRepoPath?: string | null) => void;
   onOpenStashDialog?: () => void;
   onToggleIncludeIgnored: () => void;
   onRefreshTree: () => void;
@@ -146,6 +149,9 @@ export function FileExplorerTab({
   isActive = true,
   stashCount = 0,
   gitBranch = null,
+  canJumpToIssue = false,
+  onJumpToIssue,
+  onJumpToCommit,
   onOpenStashDialog,
   onToggleIncludeIgnored,
   onRefreshTree,
@@ -678,6 +684,9 @@ export function FileExplorerTab({
       diffBase={openFileState.diffBase}
       isActive={isActive}
       mcpMode={mcpMode}
+      canJumpToIssue={canJumpToIssue}
+      onJumpToIssue={onJumpToIssue}
+      onJumpToCommit={onJumpToCommit}
       onBack={() => setOpenFileState(null)}
       onNotify={onNotify}
     />

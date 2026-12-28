@@ -9,7 +9,7 @@ import {
   Tag,
   X,
 } from 'lucide-react';
-import { useCallback, useEffect, useMemo, useState } from 'react';
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { SubRepoSelector } from '@/components/SubRepoSelector';
 import { Button } from '@/components/ui/button';
 import { Input } from '@/components/ui/input';
@@ -49,6 +49,7 @@ interface GitGraphTabProps {
   scope: 'all' | 'head';
   loading: boolean;
   graphFilter: GitGraphFilter | null;
+  focusedShaRequest?: { sha: string; seq: number } | null;
   canJumpToIssue: boolean;
   stashCount?: number;
   onOpenStashDialog?: () => void;
@@ -160,6 +161,7 @@ export function GitGraphTab({
   scope,
   loading,
   graphFilter,
+  focusedShaRequest = null,
   canJumpToIssue,
   stashCount = 0,
   onOpenStashDialog,
@@ -173,6 +175,8 @@ export function GitGraphTab({
   const [detailsBySha, setDetailsBySha] = useState<Record<string, GitCommitDetail>>({});
   const [loadingSha, setLoadingSha] = useState<string | null>(null);
   const [detailErrors, setDetailErrors] = useState<Record<string, string>>({});
+  const rowRefs = useRef<Map<string, HTMLDivElement>>(new Map());
+  const lastFocusSeqRef = useRef<number>(-1);
 
   useEffect(() => {
     setExpandedSha(null);
@@ -215,10 +219,26 @@ export function GitGraphTab({
     if (graphFilter?.kind === 'issue' && graphFilter.focusSha) {
       setExpandedSha(graphFilter.focusSha);
       void loadCommitDetail(graphFilter.focusSha);
+    } else if (graphFilter?.kind === 'commit' && graphFilter.commits.length > 0) {
+      const targetSha = graphFilter.commits[0].sha;
+      setExpandedSha(targetSha);
+      void loadCommitDetail(targetSha);
     } else if (graphFilter) {
       setExpandedSha(null);
     }
   }, [graphFilter, loadCommitDetail]);
+
+  useEffect(() => {
+    if (!focusedShaRequest || focusedShaRequest.seq === lastFocusSeqRef.current) return;
+    lastFocusSeqRef.current = focusedShaRequest.seq;
+    const sha = focusedShaRequest.sha;
+    setExpandedSha(sha);
+    void loadCommitDetail(sha);
+    requestAnimationFrame(() => {
+      const el = rowRefs.current.get(sha);
+      el?.scrollIntoView({ block: 'center', behavior: 'smooth' });
+    });
+  }, [focusedShaRequest, loadCommitDetail]);
 
   const commits = graphFilter ? graphFilter.commits : graph?.commits || [];
   // Each view (whole graph, an issue's commits, a tag's commits, a branch's commits) keeps its own position,
@@ -229,7 +249,9 @@ export function GitGraphTab({
       ? `issue:${graphFilter.issueNumber}`
       : graphFilter.kind === 'branch'
         ? `branch:${graphFilter.branchName}`
-        : `tag:${graphFilter.isUnreleased ? '' : graphFilter.tagName}`;
+        : graphFilter.kind === 'commit'
+          ? `commit:${graphFilter.sha}`
+          : `tag:${graphFilter.isUnreleased ? '' : graphFilter.tagName}`;
   const graphScroll = useScrollMemory(`graph:${repoPath ?? ''}:${scope}:${filterKey}`, isActive);
   const filteredCommits = useMemo(() => {
     const q = searchQuery.trim().toLowerCase();
@@ -298,7 +320,10 @@ export function GitGraphTab({
   const dirtyCount = graph?.dirtyCount ?? 0;
   const centerY = GRAPH_ROW_HEIGHT / 2;
   const isFilterLoading = Boolean(
-    (graphFilter?.kind === 'tag' || graphFilter?.kind === 'branch') && graphFilter.loading,
+    (graphFilter?.kind === 'tag' ||
+      graphFilter?.kind === 'branch' ||
+      graphFilter?.kind === 'commit') &&
+      graphFilter.loading,
   );
 
   return (
@@ -343,6 +368,25 @@ export function GitGraphTab({
                       <span className="tabular shrink-0 text-[11px] text-[var(--ui-muted)]">
                         · 커밋 {graphFilter.commits.length}개
                       </span>
+                    )}
+                  </>
+                ) : graphFilter.kind === 'commit' ? (
+                  <>
+                    <GitCommitHorizontal className="h-3.5 w-3.5 shrink-0 text-[var(--ui-primary)]" />
+                    <span className="font-mono-code shrink-0 font-semibold text-[var(--ui-primary)]">
+                      {graphFilter.sha.slice(0, 7)}
+                    </span>
+                    {isFilterLoading ? (
+                      <span className="inline-flex items-center gap-1 text-[11px] text-[var(--ui-muted)]">
+                        <Loader2 className="h-3 w-3 animate-spin" />
+                        불러오는 중…
+                      </span>
+                    ) : graphFilter.commits[0] ? (
+                      <span className="truncate font-medium text-[var(--ui-fg)]">
+                        {graphFilter.commits[0].subject}
+                      </span>
+                    ) : (
+                      <span className="truncate text-[var(--ui-muted)]">커밋</span>
                     )}
                   </>
                 ) : (
@@ -502,7 +546,14 @@ export function GitGraphTab({
               const linkedIssueNums = [...linkedIssueSet];
 
               return (
-                <div key={commit.sha} className={isExpanded ? 'bg-[var(--ui-subtle)]' : undefined}>
+                <div
+                  key={commit.sha}
+                  ref={(el) => {
+                    if (el) rowRefs.current.set(commit.sha, el);
+                    else rowRefs.current.delete(commit.sha);
+                  }}
+                  className={isExpanded ? 'bg-[var(--ui-subtle)]' : undefined}
+                >
                   <div
                     role="button"
                     tabIndex={0}

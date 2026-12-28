@@ -5,6 +5,7 @@ import { isAbsolute, join, resolve } from 'node:path';
 import { promisify } from 'node:util';
 import { isGeneratedOrLockPath, truncateDiffBundle } from './diff-bundle.mjs';
 import { isTestPath } from './file-changes.mjs';
+import { parseGitBlamePorcelain } from './git-blame.mjs';
 import { buildIssueGitIndex, extractIssueNumberFromBranch } from './issue-links.mjs';
 
 const execFileAsync = promisify(execFile);
@@ -186,10 +187,10 @@ function defaultGitRunner(cmd, args, options) {
 }
 
 export function createGitClient(runner = defaultGitRunner) {
-  async function runGitRaw(cwd, args, { maxBuffer = 2 * 1024 * 1024 } = {}) {
+  async function runGitRaw(cwd, args, { maxBuffer = 2 * 1024 * 1024, timeout = 5000 } = {}) {
     const { stdout } = await runner('git', args, {
       cwd,
-      timeout: 5000,
+      timeout,
       maxBuffer,
       env: { ...process.env, GIT_OPTIONAL_LOCKS: '0' },
     });
@@ -1438,6 +1439,74 @@ export function createGitClient(runner = defaultGitRunner) {
     }
   }
 
+  /**
+   * Fetch line-by-line git blame metadata for a single tracked file.
+   * Untracked files and repositories without commits return `{ available: false, reason }`.
+   */
+  async function getFileBlame(
+    repoPath,
+    relPath,
+    { startLine = null, endLine = null, timeoutMs = 10000 } = {},
+  ) {
+    if (typeof relPath !== 'string' || !relPath.trim() || relPath.includes('\0')) {
+      throw Object.assign(new Error('Invalid relative path'), { status: 400 });
+    }
+    const cleanRel = relPath.replace(/\\/g, '/').replace(/^\/+/, '');
+    if (!cleanRel || cleanRel.split('/').includes('..')) {
+      throw Object.assign(new Error('Invalid relative path'), { status: 400 });
+    }
+
+    const args = ['blame', '--porcelain'];
+    let parsedStart = 1;
+    if (startLine !== null || endLine !== null) {
+      const s = Number(startLine);
+      const e = Number(endLine);
+      if (!Number.isInteger(s) || !Number.isInteger(e) || s <= 0 || e < s) {
+        throw Object.assign(new Error('Invalid blame line range'), { status: 400 });
+      }
+      parsedStart = s;
+      args.push('-L', `${s},${e}`);
+    }
+    args.push('--', cleanRel);
+
+    let raw = '';
+    try {
+      raw = await runGitRaw(repoPath, args, {
+        maxBuffer: 16 * 1024 * 1024,
+        timeout: timeoutMs,
+      });
+    } catch (err) {
+      const msg = `${err?.stderr || ''} ${err?.message || ''}`;
+      if (NO_COMMITS_ERR_RE.test(msg) || /no commits|bad revision|no such ref/i.test(msg)) {
+        return {
+          available: false,
+          reason: 'no_commits',
+          commits: {},
+          lineShas: [],
+          startLine: 1,
+          endLine: 0,
+        };
+      }
+      if (/no such path|not tracked|is outside repository|cannot stat/i.test(msg)) {
+        return {
+          available: false,
+          reason: 'untracked',
+          commits: {},
+          lineShas: [],
+          startLine: 1,
+          endLine: 0,
+        };
+      }
+      throw err;
+    }
+
+    const parsed = parseGitBlamePorcelain(raw, { startLine: parsedStart });
+    return {
+      available: true,
+      ...parsed,
+    };
+  }
+
   return {
     resolveGitRepo,
     discoverSubRepos,
@@ -1447,6 +1516,7 @@ export function createGitClient(runner = defaultGitRunner) {
     getWorkingTreeStatus,
     getFileWorkingTreeStatus,
     getFileDiff,
+    getFileBlame,
     compareFiles,
     getBranchChanges,
     getDiffBundle,

@@ -5,7 +5,9 @@ import {
   Crosshair,
   ExternalLink,
   FileCode2,
+  GitCommitHorizontal,
   Globe,
+  History,
   Loader2,
   Maximize2,
   MessageSquarePlus,
@@ -22,6 +24,11 @@ import type { CodeSelection } from '@/components/CodeViewer';
 import { DocumentFindBar, findMatchRanges } from '@/components/DocumentFindBar';
 import { FilePreviewPane } from '@/components/FilePreviewPane';
 import { Button } from '@/components/ui/button';
+import {
+  type BlameOverlayData,
+  formatRelativeBlameTime,
+  lookupBlameCommit,
+} from '@/lib/blame-overlay';
 import { formatLineRange, formatPickedComponentSummary } from '@/lib/html-picker';
 import { attachAndNotify, copyAndNotify, openNativeTabAndNotify } from '@/lib/notify';
 import {
@@ -31,12 +38,19 @@ import {
   fetchRawAsDataUrl,
   getUrlToken,
 } from '@/lib/sidecar';
-import type { FileContentResponse, FileSaveResponse, PickedHtmlComponent } from '@/types';
+import { formatShortTime } from '@/lib/utils';
+import type {
+  FileContentResponse,
+  FileSaveResponse,
+  GitBlameResponse,
+  PickedHtmlComponent,
+} from '@/types';
 import {
   buildCodeSelectionAttachment,
   buildPickedElementAttachment,
 } from '../../../../../../src/chat-context.mjs';
 import { parseChangedLines } from '../../../../../../src/diff-lines.mjs';
+import { tokenizeIssueReferences } from '../../../../../../src/issue-links.mjs';
 import { FileStatusBadge } from './FileBadges';
 import { HtmlPreviewPane } from './HtmlPreviewPane';
 import { type SvgBgMode, type SvgMeta, SvgPreviewPane } from './SvgPreviewPane';
@@ -65,6 +79,9 @@ interface FileDetailViewProps {
   /** Whether the File tab is visible; keyboard shortcuts only apply then. */
   isActive: boolean;
   mcpMode: boolean;
+  canJumpToIssue?: boolean;
+  onJumpToIssue?: (issueNumber: number, targetSubRepoPath?: string | null) => void;
+  onJumpToCommit?: (sha: string, targetSubRepoPath?: string | null) => void;
   onBack: () => void;
   onNotify: (msg: string, isError?: boolean) => void;
 }
@@ -78,6 +95,9 @@ export function FileDetailView({
   diffBase,
   isActive,
   mcpMode,
+  canJumpToIssue = false,
+  onJumpToIssue,
+  onJumpToCommit,
   onBack,
   onNotify,
 }: FileDetailViewProps) {
@@ -115,6 +135,15 @@ export function FileDetailView({
   const [findFocusSignal, setFindFocusSignal] = useState(0);
   const [reportedFindTotal, setReportedFindTotal] = useState(0);
   const [filterFocusSignal, setFilterFocusSignal] = useState(0);
+
+  // Per-line Git Blame state (lazy-fetched only when enabled)
+  const [blameEnabled, setBlameEnabled] = useState(false);
+  const [blameLoading, setBlameLoading] = useState(false);
+  const [blameError, setBlameError] = useState<string | null>(null);
+  const [blameResponse, setBlameResponse] = useState<GitBlameResponse | null>(null);
+  const [activeCodeLine, setActiveCodeLine] = useState<number>(1);
+  const blameCacheRef = useRef<Map<string, GitBlameResponse>>(new Map());
+  const blameReqIdRef = useRef(0);
 
   const iframeRef = useRef<HTMLIFrameElement | null>(null);
   const activeFindMarkRef = useRef<HTMLElement | null>(null);
@@ -333,6 +362,12 @@ export function FileDetailView({
     setFindOpen(false);
     setFindQuery('');
     setFindActiveIndex(0);
+    setBlameEnabled(false);
+    setBlameResponse(null);
+    setBlameError(null);
+    setBlameLoading(false);
+    setActiveCodeLine(1);
+    blameReqIdRef.current += 1;
   }, [selectedPath]);
 
   // CodeMirror works with "\n" lines; compare and save in that form, restoring CRLF on save.
@@ -343,6 +378,104 @@ export function FileDetailView({
   const usesCrlf = Boolean(fileContent?.content?.includes('\r\n'));
   const dirty = draft !== null && draft !== savedText;
   const canEdit = Boolean(canShowCode && fileContent?.editable);
+  const canToggleBlame = Boolean(canShowCode && fileContent?.blameAvailable);
+
+  const fetchBlameWindow = useCallback(
+    async (opts?: { startLine?: number; endLine?: number }) => {
+      if (!repoPath || !fileContent?.blameAvailable) return;
+      const rangeKey =
+        opts?.startLine && opts?.endLine ? `${opts.startLine}-${opts.endLine}` : 'default';
+      const cacheKey = `${repoPath}:${selectedPath}:${fileContent.contentHash || ''}:${rangeKey}`;
+      const cached = blameCacheRef.current.get(cacheKey);
+      if (cached) {
+        setBlameResponse(cached);
+        setBlameError(null);
+        return;
+      }
+      const reqId = ++blameReqIdRef.current;
+      setBlameLoading(true);
+      setBlameError(null);
+      try {
+        const qs = new URLSearchParams({ repoPath, path: selectedPath });
+        if (opts?.startLine && opts?.endLine) {
+          qs.set('startLine', String(opts.startLine));
+          qs.set('endLine', String(opts.endLine));
+        }
+        const data = await apiFetch<GitBlameResponse>(`/api/git/blame?${qs.toString()}`);
+        if (reqId !== blameReqIdRef.current) return;
+        if (!data.available) {
+          setBlameResponse(null);
+          setBlameError(
+            data.reason === 'untracked'
+              ? '아직 추적되지 않은 파일입니다.'
+              : data.reason === 'no_commits'
+                ? '아직 커밋 이력이 없습니다.'
+                : data.reason === 'not_git_repo'
+                  ? 'Git 저장소가 아닙니다.'
+                  : '변경 이력을 불러올 수 없습니다.',
+          );
+          return;
+        }
+        blameCacheRef.current.set(cacheKey, data);
+        setBlameResponse(data);
+      } catch (err) {
+        if (reqId !== blameReqIdRef.current) return;
+        setBlameResponse(null);
+        setBlameError(err instanceof Error ? err.message : String(err));
+      } finally {
+        if (reqId === blameReqIdRef.current) {
+          setBlameLoading(false);
+        }
+      }
+    },
+    [repoPath, selectedPath, fileContent?.blameAvailable, fileContent?.contentHash],
+  );
+
+  // Lazy-fetch blame only when enabled in Code view.
+  useEffect(() => {
+    if (!blameEnabled || !canToggleBlame || viewMode !== 'code' || dirty) return;
+    if (!blameResponse) {
+      void fetchBlameWindow();
+      return;
+    }
+    if (
+      blameResponse.truncated &&
+      (activeCodeLine < blameResponse.startLine || activeCodeLine > blameResponse.endLine)
+    ) {
+      const timer = window.setTimeout(() => {
+        const half = 200;
+        const startLine = Math.max(1, activeCodeLine - half);
+        const endLine = Math.min(
+          blameResponse.totalLines || activeCodeLine + half,
+          activeCodeLine + half,
+        );
+        void fetchBlameWindow({ startLine, endLine });
+      }, 200);
+      return () => window.clearTimeout(timer);
+    }
+  }, [
+    blameEnabled,
+    canToggleBlame,
+    viewMode,
+    dirty,
+    blameResponse,
+    activeCodeLine,
+    fetchBlameWindow,
+  ]);
+
+  const activeBlameData = useMemo<BlameOverlayData | null>(() => {
+    if (!blameEnabled || dirty || !blameResponse?.available) return null;
+    return {
+      commits: blameResponse.commits,
+      lineShas: blameResponse.lineShas,
+      startLine: blameResponse.startLine,
+    };
+  }, [blameEnabled, dirty, blameResponse]);
+
+  const activeBlameCommit = useMemo(
+    () => lookupBlameCommit(activeBlameData, activeCodeLine),
+    [activeBlameData, activeCodeLine],
+  );
 
   /** Save the draft. Returns true when the file on disk now matches the draft. */
   const saveFile = useCallback(
@@ -692,6 +825,29 @@ export function FileDetailView({
                 }}
               >
                 <Search className="h-3.5 w-3.5" />
+              </Button>
+            ) : null}
+            {viewMode === 'code' && canToggleBlame ? (
+              <Button
+                type="button"
+                variant={blameEnabled ? 'secondary' : 'ghost'}
+                size="sm"
+                aria-pressed={blameEnabled}
+                disabled={editing && dirty}
+                title={
+                  editing && dirty
+                    ? '저장하지 않은 변경이 있어 Blame을 잠시 비활성화했습니다'
+                    : '줄별 변경 이력(Git Blame) 표시 전환'
+                }
+                onClick={() => setBlameEnabled((prev) => !prev)}
+                className="h-7 gap-1 px-2 text-[11.5px]"
+              >
+                {blameLoading ? (
+                  <Loader2 className="h-3 w-3 animate-spin" />
+                ) : (
+                  <History className="h-3.5 w-3.5" />
+                )}
+                Blame
               </Button>
             ) : null}
             {canCopyContent ? (
@@ -1428,26 +1584,156 @@ export function FileDetailView({
             </div>
           }
         >
-          <CodeViewer
-            key={selectedPath}
-            content={draft ?? fileContent.content ?? ''}
-            editable={editing}
-            onChange={setDraft}
-            onSave={() => void saveFile()}
-            onLineNumberClick={({ startLine, endLine }) => {
-              const link = `${selectedPath}:${formatLineRange(startLine, endLine)}`;
-              void copyAndNotify(link, `줄 링크를 복사했습니다: ${link}`, onNotify);
-            }}
-            filePath={selectedPath}
-            active={isActive}
-            highlightRange={highlightRange}
-            findQuery={findOpen && codeSearchable ? findQuery : ''}
-            findCaseSensitive={findCaseSensitive}
-            findActiveIndex={resolvedFindIndex}
-            onFindMatchCountChange={setReportedFindTotal}
-            lineChanges={dirty ? null : lineChanges}
-            onAttachSelection={(sel) => void handleAttachCodeSelection(sel)}
-          />
+          <div className="flex min-h-0 flex-1 flex-col overflow-hidden">
+            {blameEnabled && canToggleBlame ? (
+              <div className="flex shrink-0 flex-wrap items-center justify-between gap-2 border-b border-[var(--ui-border)] bg-[var(--ui-subtle)] px-3.5 py-1.5 text-[11.5px]">
+                {blameLoading && !activeBlameCommit ? (
+                  <span className="inline-flex items-center gap-1.5 text-[var(--ui-muted)]">
+                    <Loader2 className="h-3 w-3 animate-spin" />
+                    변경 이력을 불러오는 중…
+                  </span>
+                ) : blameError ? (
+                  <span className="text-[var(--ui-bad)]">{blameError}</span>
+                ) : editing && dirty ? (
+                  <span className="text-[var(--ui-muted)]">
+                    저장하지 않은 변경이 있어 Blame 표시가 일시 중지되었습니다.
+                  </span>
+                ) : activeBlameCommit ? (
+                  <>
+                    <div className="flex min-w-0 flex-1 flex-wrap items-center gap-x-2 gap-y-0.5">
+                      <span className="font-mono-code tabular shrink-0 text-[10.5px] text-[var(--ui-muted)]">
+                        L{activeCodeLine}
+                      </span>
+                      {activeBlameCommit.uncommitted ? (
+                        <span className="font-medium text-[var(--ui-changed)]">
+                          {activeBlameCommit.authorName}
+                        </span>
+                      ) : (
+                        <button
+                          type="button"
+                          title={`커밋 SHA 복사: ${activeBlameCommit.sha}`}
+                          onClick={() =>
+                            void copyAndNotify(
+                              activeBlameCommit.sha,
+                              `커밋 SHA를 복사했습니다: ${activeBlameCommit.shortSha}`,
+                              onNotify,
+                            )
+                          }
+                          className="font-mono-code inline-flex shrink-0 items-center gap-1 rounded border border-[var(--ui-border-strong)] bg-[var(--ui-card)] px-1.5 py-[1px] text-[10.5px] font-medium text-[var(--ui-fg)] hover:border-[var(--ui-primary)] hover:text-[var(--ui-primary)] cursor-pointer"
+                        >
+                          <GitCommitHorizontal className="h-2.5 w-2.5" />
+                          {activeBlameCommit.shortSha}
+                        </button>
+                      )}
+                      <span className="shrink-0 text-[var(--ui-soft)]">
+                        {activeBlameCommit.authorName}
+                      </span>
+                      {activeBlameCommit.authoredAt ? (
+                        <span
+                          className="tabular shrink-0 text-[11px] text-[var(--ui-muted)]"
+                          title={formatShortTime(activeBlameCommit.authoredAt)}
+                        >
+                          {formatRelativeBlameTime(activeBlameCommit.authoredAt)} 전
+                        </span>
+                      ) : null}
+                      {activeBlameCommit.summary ? (
+                        <span className="min-w-0 truncate text-[var(--ui-fg)]">
+                          {canJumpToIssue && onJumpToIssue
+                            ? tokenizeIssueReferences(activeBlameCommit.summary).map((tok, i) =>
+                                tok.type === 'issue' ? (
+                                  <button
+                                    key={`${tok.issueNumber}-${i}`}
+                                    type="button"
+                                    onClick={() =>
+                                      onJumpToIssue(
+                                        tok.issueNumber,
+                                        blameResponse?.repoPath ?? fileContent.blameRepoPath,
+                                      )
+                                    }
+                                    className="font-mono-code text-[var(--ui-primary)] hover:underline cursor-pointer"
+                                  >
+                                    {tok.raw}
+                                  </button>
+                                ) : (
+                                  <span key={`bt-${i}`}>{tok.value}</span>
+                                ),
+                              )
+                            : activeBlameCommit.summary}
+                        </span>
+                      ) : null}
+                    </div>
+                    <div className="flex shrink-0 items-center gap-1">
+                      {canJumpToIssue && onJumpToIssue && activeBlameCommit.issueNumbers.length > 0
+                        ? activeBlameCommit.issueNumbers.slice(0, 3).map((num) => (
+                            <button
+                              key={num}
+                              type="button"
+                              onClick={() =>
+                                onJumpToIssue(
+                                  num,
+                                  blameResponse?.repoPath ?? fileContent.blameRepoPath,
+                                )
+                              }
+                              className="font-mono-code rounded border border-[color-mix(in_srgb,var(--ui-primary)_35%,transparent)] bg-[var(--ui-accent-soft)] px-1.5 py-[1px] text-[10.5px] font-medium text-[var(--ui-primary)] hover:underline cursor-pointer"
+                              title={`이슈 #${num} 상세 열기`}
+                            >
+                              #{num}
+                            </button>
+                          ))
+                        : null}
+                      {!activeBlameCommit.uncommitted && onJumpToCommit ? (
+                        <Button
+                          type="button"
+                          variant="outline"
+                          size="sm"
+                          onClick={() =>
+                            onJumpToCommit(
+                              activeBlameCommit.sha,
+                              blameResponse?.repoPath ?? fileContent.blameRepoPath,
+                            )
+                          }
+                          className="h-6 px-2 text-[11px]"
+                        >
+                          그래프 보기
+                        </Button>
+                      ) : null}
+                    </div>
+                  </>
+                ) : (
+                  <span className="text-[var(--ui-muted)]">
+                    L{activeCodeLine} · 줄을 클릭해 변경 이력을 확인하세요.
+                    {blameResponse?.truncated
+                      ? ` (대용량 파일: L${blameResponse.startLine}-L${blameResponse.endLine} 구간 표시 중)`
+                      : ''}
+                  </span>
+                )}
+              </div>
+            ) : null}
+            <CodeViewer
+              key={selectedPath}
+              content={draft ?? fileContent.content ?? ''}
+              editable={editing}
+              onChange={setDraft}
+              onSave={() => void saveFile()}
+              onLineNumberClick={({ startLine, endLine }) => {
+                setActiveCodeLine(startLine);
+                const link = `${selectedPath}:${formatLineRange(startLine, endLine)}`;
+                void copyAndNotify(link, `줄 링크를 복사했습니다: ${link}`, onNotify);
+              }}
+              onActiveLineChange={setActiveCodeLine}
+              onBlameLineClick={setActiveCodeLine}
+              blameData={activeBlameData}
+              filePath={selectedPath}
+              active={isActive}
+              highlightRange={highlightRange}
+              findQuery={findOpen && codeSearchable ? findQuery : ''}
+              findCaseSensitive={findCaseSensitive}
+              findActiveIndex={resolvedFindIndex}
+              onFindMatchCountChange={setReportedFindTotal}
+              lineChanges={dirty ? null : lineChanges}
+              onAttachSelection={(sel) => void handleAttachCodeSelection(sel)}
+            />
+          </div>
         </Suspense>
       )}
     </div>

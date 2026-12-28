@@ -17,10 +17,16 @@ export function useGitGraph(showToast: Notify) {
   const [limit, setLimitState] = useState(GIT_GRAPH_PAGE_SIZE);
   const [loading, setLoading] = useState(false);
   const [filter, setFilter] = useState<GitGraphFilter | null>(null);
+  const [focusedShaRequest, setFocusedShaRequest] = useState<{ sha: string; seq: number } | null>(
+    null,
+  );
   const scopeRef = useRef<Scope>(scope);
   const limitRef = useRef(limit);
   const reqIdRef = useRef(0);
   const filterReqIdRef = useRef(0);
+  const focusSeqRef = useRef(0);
+  const graphRef = useRef<GitGraphResponse | null>(graph);
+  graphRef.current = graph;
   // Repo the shown graph belongs to; null means it must be (re)loaded when the tab opens.
   const loadedForRef = useRef<string | null>(null);
 
@@ -112,6 +118,7 @@ export function useGitGraph(showToast: Notify) {
     loadedForRef.current = null;
     setGraph(null);
     setFilter(null);
+    setFocusedShaRequest(null);
     setLimit(GIT_GRAPH_PAGE_SIZE);
   }, [setLimit]);
 
@@ -209,11 +216,53 @@ export function useGitGraph(showToast: Notify) {
     [showToast],
   );
 
+  /** Jump directly to a specific commit SHA: focus it in the loaded graph, or load it alone. */
+  const focusCommit = useCallback(
+    async (targetRepo: string, sha: string, isStillTarget: () => boolean) => {
+      if (!targetRepo || !sha) return;
+      const lowerSha = sha.toLowerCase();
+      const loadedCommits =
+        loadedForRef.current === targetRepo ? graphRef.current?.commits || [] : [];
+      const existing = loadedCommits.find(
+        (c) => c.sha.toLowerCase() === lowerSha || c.sha.toLowerCase().startsWith(lowerSha),
+      );
+      if (existing) {
+        filterReqIdRef.current += 1;
+        setFilter(null);
+        focusSeqRef.current += 1;
+        setFocusedShaRequest({ sha: existing.sha, seq: focusSeqRef.current });
+        return;
+      }
+
+      const reqId = ++filterReqIdRef.current;
+      setFilter({ kind: 'commit', sha, commits: [], loading: true });
+      try {
+        const qs = new URLSearchParams({ repoPath: targetRepo, sha });
+        const data = await apiFetch<{ commit: GitGraphCommit | null }>(
+          `/api/git/commit?${qs.toString()}`,
+        );
+        if (reqId !== filterReqIdRef.current || !isStillTarget()) return;
+        const commits = data.commit ? [data.commit] : [];
+        setFilter({ kind: 'commit', sha: data.commit?.sha || sha, commits, loading: false });
+        if (data.commit?.sha) {
+          focusSeqRef.current += 1;
+          setFocusedShaRequest({ sha: data.commit.sha, seq: focusSeqRef.current });
+        }
+      } catch (err) {
+        if (reqId !== filterReqIdRef.current) return;
+        showToast(`커밋 조회 실패: ${err instanceof Error ? err.message : String(err)}`, true);
+        setFilter((prev) => (prev?.kind === 'commit' ? { ...prev, loading: false } : prev));
+      }
+    },
+    [showToast],
+  );
+
   /** Back from a filter to the full graph; loads it if it isn't this repo's yet. */
   const clearFilter = useCallback(
     (targetRepo: string | null, isGitRepo: boolean, hasGraph: boolean) => {
       filterReqIdRef.current += 1;
       setFilter(null);
+      setFocusedShaRequest(null);
       if (targetRepo && isGitRepo && (!hasGraph || loadedForRef.current !== targetRepo)) {
         void refresh(targetRepo);
       }
@@ -227,6 +276,7 @@ export function useGitGraph(showToast: Notify) {
     limit,
     loading,
     filter,
+    focusedShaRequest,
     setLimit,
     refresh,
     invalidate,
@@ -239,6 +289,7 @@ export function useGitGraph(showToast: Notify) {
     showIssueCommits,
     showTagCommits,
     showBranchCommits,
+    focusCommit,
     clearFilter,
   };
 }

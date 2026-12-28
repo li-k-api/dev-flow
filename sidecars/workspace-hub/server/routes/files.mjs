@@ -380,6 +380,14 @@ export function registerFilesRoutes(router, ctx) {
       content,
       contentHash: hashFileContent(buf),
       editable: content !== null && !isInsideGitDir(relPath) && isLosslessUtf8(buf, content),
+      blameAvailable: Boolean(
+        diffRepoPath &&
+          !isBinary &&
+          !isInsideGitDir(relPath) &&
+          fileStatus?.status !== '?' &&
+          fileStatus?.status !== 'A',
+      ),
+      blameRepoPath: diffRepoPath,
       status: fileStatus,
       diff,
       previewUrl: isHtml || isSvg ? previewKeyedUrl(rootReal, relPath, 'preview') : null,

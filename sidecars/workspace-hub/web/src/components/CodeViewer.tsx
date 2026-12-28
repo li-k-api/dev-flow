@@ -36,6 +36,7 @@ import { Copy, MessageSquarePlus } from 'lucide-react';
 import { useEffect, useRef, useState } from 'react';
 import { findMatchRanges } from '@/components/DocumentFindBar';
 import { ContextMenu, MenuItem } from '@/components/ui/context-menu';
+import { type BlameOverlayData, blameOverlay, setBlameOverlay } from '@/lib/blame-overlay';
 import { changeGutter, setLineChanges } from '@/lib/change-gutter';
 import { EDITOR_THEME_SPEC } from '@/lib/codemirror-theme';
 import { copyTextToClipboard } from '@/lib/sidecar';
@@ -55,6 +56,12 @@ interface CodeViewerProps {
   findActiveIndex: number;
   /** Added / modified / deleted lines versus the last commit, shown next to the line numbers. */
   lineChanges?: ChangedLines | null;
+  /** Per-line git blame overlay data; pass null to hide the blame gutter and inline hint. */
+  blameData?: BlameOverlayData | null;
+  /** Called when the cursor moves to a different 1-based line number. */
+  onActiveLineChange?: (lineNo: number) => void;
+  /** Called when the user clicks a line in the blame gutter or inline blame hint. */
+  onBlameLineClick?: (lineNo: number) => void;
   /** Reports how many find matches the file has, so the find bar can show "n / total". */
   onFindMatchCountChange?: (total: number) => void;
   /** Allow typing; otherwise the file is read-only. */
@@ -260,6 +267,9 @@ export function CodeViewer({
   findCaseSensitive,
   findActiveIndex,
   lineChanges = null,
+  blameData = null,
+  onActiveLineChange,
+  onBlameLineClick,
   editable = false,
   onChange,
   onSave,
@@ -278,6 +288,11 @@ export function CodeViewer({
   onSaveRef.current = onSave;
   const onLineNumberClickRef = useRef(onLineNumberClick);
   onLineNumberClickRef.current = onLineNumberClick;
+  const onActiveLineChangeRef = useRef(onActiveLineChange);
+  onActiveLineChangeRef.current = onActiveLineChange;
+  const onBlameLineClickRef = useRef(onBlameLineClick);
+  onBlameLineClickRef.current = onBlameLineClick;
+  const lastActiveLineRef = useRef<number>(1);
   /** First line of a Shift+click range: the last line number clicked without Shift. */
   const lineAnchorRef = useRef<number | null>(null);
   const editModeCompartmentRef = useRef(new Compartment());
@@ -325,6 +340,9 @@ export function CodeViewer({
             },
           }),
           changeGutter(),
+          blameOverlay({
+            onSelectLine: (lineNo) => onBlameLineClickRef.current?.(lineNo),
+          }),
           highlightActiveLineGutter(),
           drawSelection(),
           bracketMatching(),
@@ -362,6 +380,11 @@ export function CodeViewer({
             if (update.selectionSet || update.docChanged) {
               const main = update.state.selection.main;
               setActiveSelection(main.empty ? null : readSelection(update.view));
+              const lineNo = update.state.doc.lineAt(main.head).number;
+              if (lineNo !== lastActiveLineRef.current) {
+                lastActiveLineRef.current = lineNo;
+                onActiveLineChangeRef.current?.(lineNo);
+              }
             }
             if (!update.docChanged) return;
             if (update.transactions.some((tr) => tr.annotation(syncFromProps))) return;
@@ -420,6 +443,11 @@ export function CodeViewer({
   useEffect(() => {
     viewRef.current?.dispatch({ effects: setLineChanges.of(lineChanges) });
   }, [content, lineChanges]);
+
+  // Blame overlay is updated whenever blame data is toggled or refreshed.
+  useEffect(() => {
+    viewRef.current?.dispatch({ effects: setBlameOverlay.of(blameData ?? null) });
+  }, [blameData]);
 
   // Scan the file only when the text or the query changes, and report the count.
   // Must run after the content effect above so it sees the updated document.

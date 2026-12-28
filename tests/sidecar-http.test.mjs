@@ -3325,4 +3325,144 @@ describe('sidecar HTTP + SSE server', () => {
       rmSync(stRepoDir, { recursive: true, force: true });
     }
   });
+
+  it('serves GET /api/git/blame with caching, untracked/non-git guards, and blameAvailable flags', async () => {
+    const blDataDir = mkdtempSync(join(tmpdir(), 'sidecar-blame-data-'));
+    const blRepoDir = realpathSync(mkdtempSync(join(tmpdir(), 'sidecar-blame-repo-')));
+    const nonGitDir = realpathSync(mkdtempSync(join(tmpdir(), 'sidecar-blame-nogit-')));
+    mkdirSync(join(blRepoDir, '.git'), { recursive: true });
+    writeFileSync(join(blRepoDir, 'tracked.js'), 'const a = 1;\nconst b = 2;\n');
+    writeFileSync(join(blRepoDir, 'untracked.js'), 'const u = 1;\n');
+    writeFileSync(join(nonGitDir, 'plain.txt'), 'hello\n');
+
+    let blameCalls = 0;
+    const sha = '1111111111111111111111111111111111111111';
+    const blServer = createSidecarServer({
+      port: 0,
+      token,
+      dataDir: blDataDir,
+      watchGit: false,
+      git: {
+        resolveGitRepo: async (dir) =>
+          dir === blRepoDir
+            ? { isGitRepo: true, repoPath: blRepoDir, branch: 'main', headSha: sha, dirtyCount: 1 }
+            : { isGitRepo: false, repoPath: dir, branch: null, headSha: null, dirtyCount: 0 },
+        discoverSubRepos: async () => [],
+        getWorkingTreeStatus: async () => ({
+          files: [{ path: 'untracked.js', status: '?', staged: false, unstaged: false }],
+        }),
+        getFileWorkingTreeStatus: async (_r, p) =>
+          p === 'untracked.js'
+            ? { path: 'untracked.js', status: '?', staged: false, unstaged: false }
+            : null,
+        getFileDiff: async () => '',
+        getFileBlame: async (_repo, relPath) => {
+          blameCalls += 1;
+          if (relPath === 'untracked.js') {
+            return {
+              available: false,
+              reason: 'untracked',
+              commits: {},
+              lineShas: [],
+              startLine: 1,
+              endLine: 0,
+            };
+          }
+          return {
+            available: true,
+            startLine: 1,
+            endLine: 2,
+            lineShas: [sha, sha],
+            commits: {
+              [sha]: {
+                sha,
+                shortSha: '1111111',
+                uncommitted: false,
+                authorName: 'Kim',
+                authorEmail: 'kim@example.com',
+                authoredAt: '2026-12-20T00:00:00.000Z',
+                summary: 'feat: blame 테스트 (#13)',
+                issueNumbers: [13],
+              },
+            },
+          };
+        },
+      },
+      github: {},
+    });
+    const { port: blPort } = await blServer.start();
+    const blBase = `http://127.0.0.1:${blPort}`;
+    const headers = { 'X-Sidecar-Token': token };
+
+    try {
+      const trackedContent = await (
+        await fetch(
+          `${blBase}/api/files/content?repoPath=${encodeURIComponent(blRepoDir)}&path=tracked.js`,
+          { headers },
+        )
+      ).json();
+      assert.equal(trackedContent.blameAvailable, true);
+      assert.equal(trackedContent.blameRepoPath, blRepoDir);
+
+      const untrackedContent = await (
+        await fetch(
+          `${blBase}/api/files/content?repoPath=${encodeURIComponent(blRepoDir)}&path=untracked.js`,
+          { headers },
+        )
+      ).json();
+      assert.equal(untrackedContent.blameAvailable, false);
+
+      const nonGitContent = await (
+        await fetch(
+          `${blBase}/api/files/content?repoPath=${encodeURIComponent(nonGitDir)}&path=plain.txt`,
+          { headers },
+        )
+      ).json();
+      assert.equal(nonGitContent.blameAvailable, false);
+
+      const firstBlame = await (
+        await fetch(
+          `${blBase}/api/git/blame?repoPath=${encodeURIComponent(blRepoDir)}&path=tracked.js`,
+          { headers },
+        )
+      ).json();
+      assert.equal(firstBlame.available, true);
+      assert.equal(firstBlame.cached, false);
+      assert.deepEqual(firstBlame.commits[sha].issueNumbers, [13]);
+      assert.equal(blameCalls, 1);
+
+      const cachedBlame = await (
+        await fetch(
+          `${blBase}/api/git/blame?repoPath=${encodeURIComponent(blRepoDir)}&path=tracked.js`,
+          { headers },
+        )
+      ).json();
+      assert.equal(cachedBlame.available, true);
+      assert.equal(cachedBlame.cached, true);
+      assert.equal(blameCalls, 1);
+
+      const untrackedBlame = await (
+        await fetch(
+          `${blBase}/api/git/blame?repoPath=${encodeURIComponent(blRepoDir)}&path=untracked.js`,
+          { headers },
+        )
+      ).json();
+      assert.equal(untrackedBlame.available, false);
+      assert.equal(untrackedBlame.reason, 'untracked');
+
+      const nonGitBlame = await (
+        await fetch(
+          `${blBase}/api/git/blame?repoPath=${encodeURIComponent(nonGitDir)}&path=plain.txt`,
+          { headers },
+        )
+      ).json();
+      assert.equal(nonGitBlame.available, false);
+      assert.equal(nonGitBlame.reason, 'not_git_repo');
+    } finally {
+      await blServer.stop();
+      rmSync(blDataDir, { recursive: true, force: true });
+      rmSync(blRepoDir, { recursive: true, force: true });
+      rmSync(nonGitDir, { recursive: true, force: true });
+    }
+  });
 });

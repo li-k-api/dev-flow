@@ -1,11 +1,33 @@
+import { createHash } from 'node:crypto';
+import { readFileSync, statSync } from 'node:fs';
+import { findOwningSubRepo } from '../../../../src/git.mjs';
 import { readBodyJson, sendJson } from '../http.mjs';
-import { normalizeRelPath } from '../workspace-files.mjs';
+import { isInsideGitDir, normalizeRelPath, resolveWorkspaceFile } from '../workspace-files.mjs';
 
 const STASH_REF_RE = /^stash@\{\d+\}$/;
+const MAX_BLAME_FILE_BYTES = 1024 * 1024;
+const MAX_FULL_BLAME_LINES = 5000;
+const BLAME_WINDOW_LINES = 400;
+const MAX_BLAME_RANGE_SPAN = 1000;
+const MAX_BLAME_CACHE_ENTRIES = 20;
+
+function looksBinaryBuffer(buf) {
+  const scanLen = Math.min(buf.length, 8192);
+  for (let i = 0; i < scanLen; i += 1) {
+    if (buf[i] === 0) return true;
+  }
+  return false;
+}
 
 export function registerGitRoutes(router, ctx) {
-  const { git, resolveRepoContext, resolveWorkspaceRoot, invalidateGitContextCache, syncState } =
-    ctx;
+  const {
+    git,
+    resolveRepoContext,
+    resolveWorkspaceRoot,
+    invalidateGitContextCache,
+    syncState,
+    fileBlameCache,
+  } = ctx;
 
   function bumpAfterStashMutation(repoPath) {
     invalidateGitContextCache?.({ refsChanged: true });
@@ -369,5 +391,204 @@ export function registerGitRoutes(router, ctx) {
     const stashes =
       typeof git.listStashes === 'function' ? await git.listStashes(gitInfo.repoPath) : [];
     sendJson(res, 200, { ok: true, stashes });
+  });
+
+  // Per-line Git Blame for a single tracked text file (with LRU cache & large-file windowing).
+  router.add('GET', '/api/git/blame', async ({ res, url }) => {
+    const rootReal = resolveWorkspaceRoot(url.searchParams.get('repoPath'));
+    const reqPath = url.searchParams.get('path') || '';
+    const { targetAbs, relPath } = resolveWorkspaceFile(rootReal, reqPath);
+    if (isInsideGitDir(relPath)) {
+      sendJson(res, 200, {
+        available: false,
+        reason: 'untracked',
+        totalLines: 0,
+        startLine: 1,
+        endLine: 0,
+        truncated: false,
+        commits: {},
+        lineShas: [],
+      });
+      return;
+    }
+
+    const stat = statSync(targetAbs);
+    if (!stat.isFile()) {
+      sendJson(res, 400, { error: 'Path is not a file' });
+      return;
+    }
+
+    const { git: gitInfo } = await resolveRepoContext(rootReal, {
+      includeStatus: false,
+      includeMerge: false,
+    });
+
+    let owningRepoPath = null;
+    let owningRelPath = null;
+    let headSha = null;
+
+    if (gitInfo.isGitRepo && gitInfo.repoPath) {
+      owningRepoPath = rootReal;
+      owningRelPath = relPath;
+      headSha = gitInfo.headSha ?? null;
+    } else if (
+      gitInfo.isMultiRepo &&
+      Array.isArray(gitInfo.subRepos) &&
+      gitInfo.subRepos.length > 0
+    ) {
+      const owned = findOwningSubRepo(gitInfo.subRepos, relPath);
+      if (owned?.repoRelPath) {
+        owningRepoPath = owned.subRepo.repoPath;
+        owningRelPath = owned.repoRelPath;
+        headSha = owned.subRepo.headSha ?? null;
+      }
+    }
+
+    if (!owningRepoPath || !owningRelPath) {
+      sendJson(res, 200, {
+        available: false,
+        reason: 'not_git_repo',
+        totalLines: 0,
+        startLine: 1,
+        endLine: 0,
+        truncated: false,
+        commits: {},
+        lineShas: [],
+      });
+      return;
+    }
+
+    if (stat.size > MAX_BLAME_FILE_BYTES) {
+      sendJson(res, 200, {
+        available: false,
+        reason: 'too_large',
+        totalLines: 0,
+        startLine: 1,
+        endLine: 0,
+        truncated: false,
+        commits: {},
+        lineShas: [],
+      });
+      return;
+    }
+
+    const buf = readFileSync(targetAbs);
+    if (looksBinaryBuffer(buf)) {
+      sendJson(res, 200, {
+        available: false,
+        reason: 'binary',
+        totalLines: 0,
+        startLine: 1,
+        endLine: 0,
+        truncated: false,
+        commits: {},
+        lineShas: [],
+      });
+      return;
+    }
+
+    const text = buf.toString('utf-8');
+    const normalizedText = text.replace(/(\r\n|\r|\n)$/, '');
+    const totalLines = normalizedText === '' ? 0 : normalizedText.split(/\r\n|\r|\n/).length;
+    if (totalLines === 0) {
+      sendJson(res, 200, {
+        available: true,
+        repoPath: owningRepoPath,
+        headSha,
+        totalLines: 0,
+        startLine: 1,
+        endLine: 0,
+        truncated: false,
+        commits: {},
+        lineShas: [],
+        cached: false,
+      });
+      return;
+    }
+
+    const rawStart = url.searchParams.get('startLine');
+    const rawEnd = url.searchParams.get('endLine');
+    const hasExplicitRange = rawStart !== null || rawEnd !== null;
+    let effStart = 1;
+    let effEnd = totalLines;
+
+    if (hasExplicitRange) {
+      const parsedStart = rawStart !== null ? Number(rawStart) : 1;
+      const parsedEnd = rawEnd !== null ? Number(rawEnd) : parsedStart + BLAME_WINDOW_LINES - 1;
+      if (!Number.isFinite(parsedStart) || !Number.isFinite(parsedEnd)) {
+        sendJson(res, 400, { error: 'Invalid blame line range' });
+        return;
+      }
+      effStart = Math.max(1, Math.min(totalLines, Math.trunc(parsedStart)));
+      effEnd = Math.max(effStart, Math.min(totalLines, Math.trunc(parsedEnd)));
+      if (effEnd - effStart + 1 > MAX_BLAME_RANGE_SPAN) {
+        effEnd = Math.min(totalLines, effStart + MAX_BLAME_RANGE_SPAN - 1);
+      }
+    } else if (totalLines > MAX_FULL_BLAME_LINES) {
+      effStart = 1;
+      effEnd = Math.min(totalLines, BLAME_WINDOW_LINES);
+    }
+
+    const truncated = effStart > 1 || effEnd < totalLines;
+    const contentHash = createHash('sha256').update(buf).digest('hex');
+    const cacheKey = `${owningRepoPath}::${owningRelPath}::${headSha || ''}::${contentHash}::${effStart}-${effEnd}`;
+
+    if (fileBlameCache?.has(cacheKey)) {
+      const cached = fileBlameCache.get(cacheKey);
+      // Refresh LRU position
+      fileBlameCache.delete(cacheKey);
+      fileBlameCache.set(cacheKey, cached);
+      sendJson(res, 200, { ...cached, cached: true });
+      return;
+    }
+
+    const blameOpts = truncated || hasExplicitRange ? { startLine: effStart, endLine: effEnd } : {};
+    const blameRes =
+      typeof git.getFileBlame === 'function'
+        ? await git.getFileBlame(owningRepoPath, owningRelPath, blameOpts)
+        : {
+            available: false,
+            reason: 'unavailable',
+            commits: {},
+            lineShas: [],
+            startLine: 1,
+            endLine: 0,
+          };
+
+    if (!blameRes.available) {
+      sendJson(res, 200, {
+        available: false,
+        reason: blameRes.reason || 'untracked',
+        repoPath: owningRepoPath,
+        headSha,
+        totalLines,
+        startLine: effStart,
+        endLine: effEnd,
+        truncated: false,
+        commits: {},
+        lineShas: [],
+      });
+      return;
+    }
+
+    const payload = {
+      available: true,
+      repoPath: owningRepoPath,
+      headSha,
+      totalLines,
+      startLine: blameRes.startLine ?? effStart,
+      endLine: blameRes.endLine ?? effEnd,
+      truncated,
+      commits: blameRes.commits || {},
+      lineShas: blameRes.lineShas || [],
+    };
+    if (fileBlameCache) {
+      if (fileBlameCache.size >= MAX_BLAME_CACHE_ENTRIES) {
+        const oldestKey = fileBlameCache.keys().next().value;
+        if (oldestKey !== undefined) fileBlameCache.delete(oldestKey);
+      }
+      fileBlameCache.set(cacheKey, payload);
+    }
+    sendJson(res, 200, { ...payload, cached: false });
   });
 }

@@ -206,7 +206,38 @@ export type GitGraphFilter =
       issueNumber?: number;
       commits: GitGraphCommit[];
       loading?: boolean;
+    }
+  | {
+      kind: 'commit';
+      sha: string;
+      commits: GitGraphCommit[];
+      loading?: boolean;
     };
+
+export interface BlameCommitMeta {
+  sha: string;
+  shortSha: string;
+  uncommitted: boolean;
+  authorName: string;
+  authorEmail: string;
+  authoredAt: string;
+  summary: string;
+  issueNumbers: number[];
+}
+
+export interface GitBlameResponse {
+  available: boolean;
+  reason?: string;
+  repoPath?: string | null;
+  headSha?: string | null;
+  totalLines: number;
+  startLine: number;
+  endLine: number;
+  truncated: boolean;
+  commits: Record<string, BlameCommitMeta>;
+  lineShas: string[];
+  cached?: boolean;
+}
 
 export type FileGitStatus = 'M' | 'A' | 'D' | 'R' | 'U' | '?';
 
@@ -406,6 +437,10 @@ export interface FileContentResponse {
   previewUrl?: string | null;
   /** Text file that can be saved back without changing its bytes (valid UTF-8, not under .git). */
   editable?: boolean;
+  /** Whether git blame can be queried for this file. */
+  blameAvailable?: boolean;
+  /** Owning Git repository path for blame (differs from workspace root in multi-repo mode). */
+  blameRepoPath?: string | null;
   status: ChangedFileSummary | null;
   diff: string;
 }

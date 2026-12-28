@@ -57,8 +57,9 @@ export function createSidecarServer(options = {}) {
   const now = options.now ?? Date.now;
 
   mkdirSync(dataDir, { recursive: true });
-  // Issue ↔ commit links depend on git state, so they are dropped with the git cache.
+  // Issue ↔ commit links and file blame results depend on git state, so they are dropped with the git cache.
   const issueGitLinksCache = new Map();
+  const fileBlameCache = new Map();
 
   const { resolveRepoContext, invalidateGitContextCache, getWorkspaceWorkingTreeStatus } =
     createRepoContext({
@@ -66,7 +67,10 @@ export function createSidecarServer(options = {}) {
       dataDir,
       appDataDir,
       now,
-      onInvalidate: () => issueGitLinksCache.clear(),
+      onInvalidate: () => {
+        issueGitLinksCache.clear();
+        fileBlameCache.clear();
+      },
     });
 
   let broadcastGitChangedRef = () => {};
@@ -129,6 +133,7 @@ export function createSidecarServer(options = {}) {
     previewKeyedUrl,
     parseRawFileUrl,
     issueGitLinksCache,
+    fileBlameCache,
     ...issues,
   };
 

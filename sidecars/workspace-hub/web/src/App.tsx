@@ -771,6 +771,30 @@ export function App() {
     void refreshStashCount(nextSubRepoPath);
   };
 
+  const jumpToCommit = (sha: string, targetSubRepoPath?: string | null) => {
+    let gitTarget = activeGitTargetPathRef.current;
+    if (targetSubRepoPath && targetSubRepoPath !== gitTarget) {
+      const nextSub = subRepos.find((sr) => sr.repoPath === targetSubRepoPath);
+      if (nextSub) {
+        handleSelectSubRepo(targetSubRepoPath);
+        gitTarget = targetSubRepoPath;
+      }
+    }
+    if (!gitTarget) return;
+    setActiveTab('git-graph');
+    void graph.focusCommit(gitTarget, sha, () => activeGitTargetPathRef.current === gitTarget);
+  };
+
+  const jumpToIssueFromFile = (issueNumber: number, targetSubRepoPath?: string | null) => {
+    if (targetSubRepoPath && targetSubRepoPath !== activeGitTargetPathRef.current) {
+      const nextSub = subRepos.find((sr) => sr.repoPath === targetSubRepoPath);
+      if (nextSub) {
+        handleSelectSubRepo(targetSubRepoPath);
+      }
+    }
+    void openIssueDetail(issueNumber);
+  };
+
   const refreshAll = async () => {
     setLoading(true);
     issues.forgetDetails();
@@ -965,6 +989,9 @@ export function App() {
             isActive={activeTab === 'files'}
             stashCount={stashCount}
             gitBranch={effectiveGit?.branch ?? null}
+            canJumpToIssue={canJumpToIssue}
+            onJumpToIssue={jumpToIssueFromFile}
+            onJumpToCommit={jumpToCommit}
             onOpenStashDialog={() => setStashDialogOpen(true)}
             onToggleIncludeIgnored={() => files.toggleIncludeIgnored(repoPath)}
             onRefreshTree={() => void files.refresh(repoPath)}
@@ -1060,6 +1087,7 @@ export function App() {
               scope={graph.scope}
               loading={graph.loading}
               graphFilter={graph.filter}
+              focusedShaRequest={graph.focusedShaRequest}
               canJumpToIssue={canJumpToIssue}
               stashCount={stashCount}
               onOpenStashDialog={() => setStashDialogOpen(true)}
