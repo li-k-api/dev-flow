@@ -93,9 +93,19 @@ try {
   assert.ok(rpcTool, 'devflow_rpc must be registered');
   assert.deepEqual(rpcTool._meta?.ui?.visibility, ['app']);
 
+  const listRes = await rpc('resources/list');
+  const appResource = listRes.resources.find((r) => r.uri === 'ui://devflow/workbench.html');
+  assert.ok(appResource, 'workbench resource must appear in resources/list');
+  const listFrameDomains = appResource._meta?.ui?.csp?.frameDomains;
+  assert.ok(Array.isArray(listFrameDomains) && listFrameDomains.length === 1);
+  assert.match(listFrameDomains[0], /^http:\/\/127\.0\.0\.1:\d+$/);
+
   const resRead = await rpc('resources/read', { uri: 'ui://devflow/workbench.html' });
   const content = resRead.contents[0];
   assert.equal(content.mimeType, 'text/html;profile=mcp-app');
+  const readFrameDomains = content._meta?.ui?.csp?.frameDomains;
+  assert.deepEqual(readFrameDomains, listFrameDomains);
+  const sidecarOrigin = readFrameDomains[0];
   assert.ok(
     content.text.includes('<meta name="color-scheme" content="light dark"'),
     'meta color-scheme present',
@@ -293,6 +303,31 @@ try {
   assert.equal(svgPreviewRes.structuredContent.ok, true);
   assert.ok(svgPreviewRes.structuredContent.text.includes('data-ag-line="1"'));
   assert.ok(svgPreviewRes.structuredContent.text.includes("script-src 'sha256-"));
+
+  // Test previewAbsoluteUrl origin matches MCP resource csp.frameDomains[0]
+  const tmpPreviewRepo = await fs.mkdtemp(path.join(os.tmpdir(), 'devflow-mcp-html-'));
+  try {
+    await fs.writeFile(
+      path.join(tmpPreviewRepo, 'index.html'),
+      '<!doctype html><html><head></head><body><h1>Hello</h1></body></html>',
+    );
+    const htmlContentRes = await rpc('tools/call', {
+      name: 'devflow_rpc',
+      arguments: {
+        method: 'GET',
+        path: `/api/files/content?repoPath=${encodeURIComponent(tmpPreviewRepo)}&path=index.html`,
+      },
+    });
+    assert.equal(htmlContentRes.structuredContent.ok, true);
+    assert.ok(
+      htmlContentRes.structuredContent.data.previewAbsoluteUrl.startsWith(
+        `${sidecarOrigin}/api/files/preview?`,
+      ),
+      'previewAbsoluteUrl origin must match csp.frameDomains[0]',
+    );
+  } finally {
+    await fs.rm(tmpPreviewRepo, { recursive: true, force: true });
+  }
 
   // Test non-/api/ guard
   const badPathRes = await rpc('tools/call', {

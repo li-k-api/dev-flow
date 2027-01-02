@@ -643,22 +643,24 @@ function buildPickerScript(filePath) {
 </script>`;
 }
 
+const PREVIEW_BOOT_SCRIPT =
+  '<script data-devflow-boot="true">(function(){try{window.parent.postMessage({type:"devflow-preview-boot"},"*");}catch(e){}})();</script>';
+
 /**
- * Annotate HTML with source line numbers and inject a <base> tag plus
- * the interactive Component Picker script for sidecar iframe previews.
+ * Annotate HTML with source line numbers and inject a <base> tag, an early boot signal,
+ * and the interactive Component Picker script for sidecar iframe previews.
  */
 export function buildHtmlPreviewDocument(html, { filePath = '', baseHref = '' } = {}) {
   let doc = annotateHtmlWithLineNumbers(html);
   const baseTag = baseHref ? `<base href="${escapeHtmlAttr(baseHref)}" />` : '';
+  const headInjection = [baseTag, PREVIEW_BOOT_SCRIPT].filter(Boolean).join('\n');
 
-  if (baseTag) {
-    if (/<head\b[^>]*>/i.test(doc)) {
-      doc = doc.replace(/<head\b[^>]*>/i, (m) => `${m}\n${baseTag}`);
-    } else if (/<html\b[^>]*>/i.test(doc)) {
-      doc = doc.replace(/<html\b[^>]*>/i, (m) => `${m}\n<head>${baseTag}</head>`);
-    } else {
-      doc = `${baseTag}\n${doc}`;
-    }
+  if (/<head\b[^>]*>/i.test(doc)) {
+    doc = doc.replace(/<head\b[^>]*>/i, (m) => `${m}\n${headInjection}`);
+  } else if (/<html\b[^>]*>/i.test(doc)) {
+    doc = doc.replace(/<html\b[^>]*>/i, (m) => `${m}\n<head>\n${headInjection}\n</head>`);
+  } else {
+    doc = `${headInjection}\n${doc}`;
   }
 
   const pickerScript = buildPickerScript(filePath);

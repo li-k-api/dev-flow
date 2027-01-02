@@ -402,6 +402,8 @@ export function registerFilesRoutes(router, ctx) {
       }
     }
 
+    const previewPath = isHtml || isSvg ? previewKeyedUrl(rootReal, relPath, 'preview') : null;
+
     sendJson(res, 200, {
       path: relPath,
       ext,
@@ -428,7 +430,8 @@ export function registerFilesRoutes(router, ctx) {
       ...(isImage || isSvg ? { baseRef, basePath, hasBaseRevision } : {}),
       status: fileStatus,
       diff,
-      previewUrl: isHtml || isSvg ? previewKeyedUrl(rootReal, relPath, 'preview') : null,
+      previewUrl: previewPath,
+      previewAbsoluteUrl: previewPath ? `http://127.0.0.1:${getPort()}${previewPath}` : null,
     });
     return;
   });

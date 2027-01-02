@@ -86,6 +86,11 @@ describe('html-source-map', () => {
     });
 
     assert.match(doc, /<base href="\/api\/files\/raw\/abc\/pages\/" \/>/);
+    const baseIdx = doc.indexOf('<base href="');
+    const bootIdx = doc.indexOf('data-devflow-boot="true"');
+    const headCloseIdx = doc.indexOf('</head>');
+    assert.ok(baseIdx !== -1 && bootIdx > baseIdx && bootIdx < headCloseIdx);
+    assert.match(doc, /devflow-preview-boot/);
     assert.match(doc, /<button id="go" data-ag-line="1" data-ag-end-line="1">Go<\/button>/);
     assert.match(doc, /data-devflow-picker="true"/);
     assert.match(doc, /var FILE_PATH = "pages\/demo\.html"/);

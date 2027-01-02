@@ -51,20 +51,22 @@ describe('preview isolation', () => {
     for (const dir of [dataDir, repoDir, otherDir]) rmSync(dir, { recursive: true, force: true });
   });
 
-  async function getPreviewUrl() {
-    const res = await fetch(
+  it('gives the UI a token-free preview URL whose key only opens this workspace', async () => {
+    const contentRes = await fetch(
       `${base}/api/files/content?repoPath=${encodeURIComponent(repoDir)}&path=site/index.html`,
       { headers: { 'X-Sidecar-Token': token } },
     );
-    assert.equal(res.status, 200);
-    const json = await res.json();
-    return json.previewUrl;
-  }
-
-  it('gives the UI a token-free preview URL whose key only opens this workspace', async () => {
-    const previewUrl = await getPreviewUrl();
+    assert.equal(contentRes.status, 200);
+    const contentJson = await contentRes.json();
+    const previewUrl = contentJson.previewUrl;
     assert.ok(previewUrl.startsWith('/api/files/preview?'));
     assert.ok(!previewUrl.includes(token), 'preview URL must not carry the API token');
+    assert.equal(contentJson.previewAbsoluteUrl, `${base}${previewUrl}`);
+    assert.ok(contentJson.previewAbsoluteUrl.startsWith('http://127.0.0.1:'));
+    assert.ok(
+      !contentJson.previewAbsoluteUrl.includes(token),
+      'absolute preview URL must not carry the API token',
+    );
     const key = new URL(previewUrl, base).searchParams.get('k');
     assert.match(key, /^[0-9a-f]{32}$/);
 

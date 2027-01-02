@@ -164,6 +164,13 @@ async function main() {
     version: '0.1.0',
   });
 
+  const appUiMeta = {
+    prefersBorder: false,
+    csp: {
+      frameDomains: [baseUrl],
+    },
+  };
+
   registerAppResource(
     server,
     'Dev Flow Workbench UI',
@@ -172,9 +179,7 @@ async function main() {
       description: 'Dev Flow auxiliary workbench UI bundle',
       mimeType: RESOURCE_MIME_TYPE,
       _meta: {
-        ui: {
-          prefersBorder: false,
-        },
+        ui: appUiMeta,
       },
     },
     async () => ({
@@ -183,6 +188,9 @@ async function main() {
           uri: APP_URI,
           mimeType: RESOURCE_MIME_TYPE,
           text: loadAppHtml(pluginRoot),
+          _meta: {
+            ui: appUiMeta,
+          },
         },
       ],
     }),

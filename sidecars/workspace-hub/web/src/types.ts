@@ -462,6 +462,8 @@ export interface FileContentResponse {
   contentHash?: string;
   /** Token-free preview URL for HTML files (scoped to the workspace by a key). */
   previewUrl?: string | null;
+  /** Absolute loopback preview URL for isolated MCP App iframes. */
+  previewAbsoluteUrl?: string | null;
   /** Text file that can be saved back without changing its bytes (valid UTF-8, not under .git). */
   editable?: boolean;
   /** Whether git blame can be queried for this file. */

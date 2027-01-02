@@ -171,6 +171,10 @@ export function FileDetailView({
     null,
   );
   const [htmlHasScripts, setHtmlHasScripts] = useState(false);
+  const [htmlPreviewMode, setHtmlPreviewMode] = useState<'live' | 'static'>('live');
+  const [iframeBootState, setIframeBootState] = useState<'idle' | 'loading' | 'ready' | 'blocked'>(
+    'idle',
+  );
 
   // Editing: `draft` holds the editor text once the user types (null = same as on disk).
   const [editing, setEditing] = useState(false);
@@ -225,6 +229,7 @@ export function FileDetailView({
         setSvgMeta(null);
         setSvgAncestorPick(null);
         setHtmlHasScripts(false);
+        setIframeBootState('idle');
         setPreviewNonce((n) => n + 1);
       }
 
@@ -302,7 +307,22 @@ export function FileDetailView({
   const canCopyContent = Boolean(canShowCode && fileContent?.content != null);
   const copyContentLabel = viewMode === 'preview' ? '원문 복사' : '파일 내용 복사';
   const canShowDiff = Boolean(fileContent?.status || fileContent?.diff);
-  const usesIframeHtmlPreview = Boolean(!mcpMode && canPreviewHtml && viewMode === 'preview');
+  const rawPreviewUrl = mcpMode
+    ? (fileContent?.previewAbsoluteUrl ?? null)
+    : (fileContent?.previewUrl ?? null);
+  const previewUrl = rawPreviewUrl ? `${rawPreviewUrl}&v=${previewNonce}` : '';
+  const canOfferLiveHtmlPreview = Boolean(
+    canPreviewHtml &&
+      !fileContent?.tooLarge &&
+      fileContent?.content != null &&
+      Boolean(rawPreviewUrl),
+  );
+  const usesIframeHtmlPreview = Boolean(
+    canOfferLiveHtmlPreview &&
+      viewMode === 'preview' &&
+      htmlPreviewMode === 'live' &&
+      (!mcpMode || iframeBootState !== 'blocked'),
+  );
   const codeSearchable = Boolean(fileContent && viewMode === 'code' && canShowCode);
   const diffSearchable = Boolean(fileContent && viewMode === 'diff' && canShowDiff);
   const htmlSearchable = Boolean(fileContent && viewMode === 'preview' && canPreviewHtml);
@@ -686,6 +706,32 @@ export function FileDetailView({
     return () => window.removeEventListener('keydown', onKeyDown);
   }, [isActive, selectedPath, paneFilterSearchable, usesUnifiedFindBar]);
 
+  // Automatically fall back to static Shadow DOM preview if the MCP host blocks the iframe.
+  useEffect(() => {
+    if (
+      !mcpMode ||
+      !canOfferLiveHtmlPreview ||
+      viewMode !== 'preview' ||
+      htmlPreviewMode !== 'live'
+    ) {
+      setIframeBootState('idle');
+      return;
+    }
+    setIframeBootState('loading');
+    const timer = window.setTimeout(() => {
+      setIframeBootState((prev) => (prev === 'ready' ? prev : 'blocked'));
+    }, 2500);
+    return () => window.clearTimeout(timer);
+  }, [
+    mcpMode,
+    canOfferLiveHtmlPreview,
+    viewMode,
+    htmlPreviewMode,
+    selectedPath,
+    previewNonce,
+    rawPreviewUrl,
+  ]);
+
   // Sync find query & active match to standalone HTML preview iframe
   useEffect(() => {
     if (!usesIframeHtmlPreview) return;
@@ -732,7 +778,7 @@ export function FileDetailView({
       lastPickedUidByKeyRef.current.set(capKey, uid);
 
       const shouldAppend = Boolean(pickerMultiModeRef.current || normalized.append);
-      const isIframeHtml = Boolean(!mcpMode && normalized.kind !== 'svg');
+      const isIframeHtml = Boolean(usesIframeHtmlPreview && normalized.kind !== 'svg');
       const newEntry: PickedElementEntry = {
         uid,
         component: normalized,
@@ -770,7 +816,7 @@ export function FileDetailView({
         );
       }
     },
-    [effectiveRoot, mcpMode, onNotify],
+    [effectiveRoot, usesIframeHtmlPreview, onNotify],
   );
 
   const handleCaptureReady = useCallback(
@@ -924,7 +970,12 @@ export function FileDetailView({
       } | null;
       if (!data || typeof data !== 'object') return;
 
+      if (data.type === 'devflow-preview-boot') {
+        setIframeBootState('ready');
+        return;
+      }
       if (data.type === 'devflow-preview-ready') {
+        setIframeBootState('ready');
         postPickerToggle(pickerEnabled);
         if (findOpen && findQuery) {
           try {
@@ -956,7 +1007,7 @@ export function FileDetailView({
         handleEscapePicker();
         return;
       }
-      if (data.type === 'devflow-component-picked' && data.payload) {
+      if (pickerEnabled && data.type === 'devflow-component-picked' && data.payload) {
         await handleComponentPicked(data.payload);
       }
     };
@@ -992,11 +1043,6 @@ export function FileDetailView({
   );
 
   const token = getUrlToken();
-  // The server hands out a preview URL that carries a workspace-scoped key, never the
-  // API token: the previewed page is untrusted and must not be able to read it.
-  const previewUrl = fileContent?.previewUrl
-    ? `${fileContent.previewUrl}&v=${previewNonce}`
-    : 'about:blank';
 
   const rawParams = new URLSearchParams({
     repoPath,
@@ -1638,24 +1684,64 @@ export function FileDetailView({
                   type="button"
                   variant="ghost"
                   size="sm"
-                  onClick={() => {
-                    if (mcpMode) requestLeave('reload');
-                    else setPreviewNonce((n) => n + 1);
-                  }}
+                  onClick={() => requestLeave('reload')}
                   title="미리보기 새로고침"
                 >
                   <RefreshCw className="h-3 w-3" />
                   새로고침
                 </Button>
+                {canOfferLiveHtmlPreview ? (
+                  <div
+                    role="group"
+                    aria-label="HTML 미리보기 모드"
+                    className="inline-flex items-center rounded-md border border-[var(--ui-border)] bg-[var(--ui-subtle)] p-0.5 text-[11px]"
+                  >
+                    <button
+                      type="button"
+                      aria-pressed={htmlPreviewMode === 'live'}
+                      onClick={() => {
+                        setHtmlPreviewMode('live');
+                        setIframeBootState('loading');
+                        if (iframeBootState === 'blocked') {
+                          setPreviewNonce((n) => n + 1);
+                        }
+                      }}
+                      className={`h-6 rounded px-1.5 transition-colors cursor-pointer ${
+                        htmlPreviewMode === 'live'
+                          ? 'bg-[var(--ui-card)] font-medium text-[var(--ui-fg)] shadow-xs'
+                          : 'text-[var(--ui-muted)] hover:text-[var(--ui-fg)]'
+                      }`}
+                    >
+                      실시간
+                    </button>
+                    <button
+                      type="button"
+                      aria-pressed={htmlPreviewMode === 'static'}
+                      onClick={() => {
+                        setHtmlPreviewMode('static');
+                        setIframeBootState('idle');
+                      }}
+                      className={`h-6 rounded px-1.5 transition-colors cursor-pointer ${
+                        htmlPreviewMode === 'static'
+                          ? 'bg-[var(--ui-card)] font-medium text-[var(--ui-fg)] shadow-xs'
+                          : 'text-[var(--ui-muted)] hover:text-[var(--ui-fg)]'
+                      }`}
+                    >
+                      정적
+                    </button>
+                  </div>
+                ) : null}
               </div>
               <span className="text-[11px] text-[var(--ui-muted)]">
                 {pickerEnabled
                   ? '요소를 클릭해 복사 · ESC 종료'
-                  : mcpMode
-                    ? htmlHasScripts
-                      ? '정적 미리보기 · 스크립트는 외부 브라우저에서 실행'
-                      : 'HTML 정적 미리보기'
-                    : 'HTML 실시간 미리보기'}
+                  : usesIframeHtmlPreview
+                    ? 'HTML 실시간 미리보기'
+                    : mcpMode && htmlPreviewMode === 'live' && iframeBootState === 'blocked'
+                      ? '실시간 미리보기 제한됨 · 정적 미리보기 표시 중'
+                      : htmlHasScripts
+                        ? '정적 미리보기 · 스크립트는 실시간 모드 또는 외부 브라우저에서 실행'
+                        : 'HTML 정적 미리보기'}
               </span>
             </div>
           )}
@@ -1703,25 +1789,25 @@ export function FileDetailView({
                 onOpenCode={canShowCode ? () => setViewMode('code') : undefined}
               />
             )
-          ) : mcpMode ? (
-            fileContent.tooLarge || fileContent.content == null ? (
-              <div className="flex min-h-0 flex-1 items-center justify-center p-4">
-                <div className="space-y-3 rounded-md border border-dashed border-[var(--ui-border-strong)] p-5 text-center text-xs text-[var(--ui-muted)]">
-                  <p>
-                    {fileContent.tooLarge
-                      ? `파일 크기가 1MB를 초과하여 인라인 HTML 미리보기를 표시하지 않습니다 (${Math.round(fileContent.size / 1024)} KB).`
-                      : 'HTML 파일 내용을 불러올 수 없습니다.'}
-                  </p>
-                  <div className="flex flex-wrap items-center justify-center gap-2">
-                    <Button
-                      type="button"
-                      variant="default"
-                      size="sm"
-                      onClick={() => void handleOpenInBrowser()}
-                    >
-                      <Globe className="h-3.5 w-3.5" />
-                      브라우저에서 열기
-                    </Button>
+          ) : fileContent.tooLarge || fileContent.content == null ? (
+            <div className="flex min-h-0 flex-1 items-center justify-center p-4">
+              <div className="space-y-3 rounded-md border border-dashed border-[var(--ui-border-strong)] p-5 text-center text-xs text-[var(--ui-muted)]">
+                <p>
+                  {fileContent.tooLarge
+                    ? `파일 크기가 1MB를 초과하여 인라인 HTML 미리보기를 표시하지 않습니다 (${Math.round(fileContent.size / 1024)} KB).`
+                    : 'HTML 파일 내용을 불러올 수 없습니다.'}
+                </p>
+                <div className="flex flex-wrap items-center justify-center gap-2">
+                  <Button
+                    type="button"
+                    variant="default"
+                    size="sm"
+                    onClick={() => void handleOpenInBrowser()}
+                  >
+                    <Globe className="h-3.5 w-3.5" />
+                    브라우저에서 열기
+                  </Button>
+                  {mcpMode ? (
                     <Button
                       type="button"
                       variant="outline"
@@ -1731,30 +1817,15 @@ export function FileDetailView({
                       <ExternalLink className="h-3.5 w-3.5" />
                       Antigravity 파일 탭에서 열기
                     </Button>
-                  </div>
+                  ) : null}
                 </div>
               </div>
-            ) : (
-              <HtmlPreviewPane
-                htmlSource={fileContent.content}
-                repoPath={repoPath}
-                filePath={selectedPath}
-                pickerEnabled={pickerEnabled}
-                findQuery={findOpen ? findQuery : ''}
-                findCaseSensitive={findCaseSensitive}
-                findActiveIndex={findActiveIndex}
-                onFindMatchCountChange={setReportedFindTotal}
-                onPick={(picked) => void handleComponentPicked(picked)}
-                onCaptureReady={handleCaptureReady}
-                onEscapePicker={handleEscapePicker}
-                onHasScriptsChange={setHtmlHasScripts}
-              />
-            )
-          ) : (
+            </div>
+          ) : usesIframeHtmlPreview ? (
             <div className="min-h-0 flex-1 bg-white">
               <iframe
                 ref={iframeRef}
-                key={`${selectedPath}:${previewNonce}`}
+                key={`${selectedPath}:${previewNonce}:${mcpMode ? 'mcp' : 'http'}`}
                 src={previewUrl}
                 title={`HTML Preview: ${selectedPath}`}
                 // No allow-same-origin: the page runs in an opaque origin. The picker and
@@ -1763,6 +1834,21 @@ export function FileDetailView({
                 className="h-full w-full border-0 bg-white"
               />
             </div>
+          ) : (
+            <HtmlPreviewPane
+              htmlSource={fileContent.content}
+              repoPath={repoPath}
+              filePath={selectedPath}
+              pickerEnabled={pickerEnabled}
+              findQuery={findOpen ? findQuery : ''}
+              findCaseSensitive={findCaseSensitive}
+              findActiveIndex={findActiveIndex}
+              onFindMatchCountChange={setReportedFindTotal}
+              onPick={(picked) => void handleComponentPicked(picked)}
+              onCaptureReady={handleCaptureReady}
+              onEscapePicker={handleEscapePicker}
+              onHasScriptsChange={setHtmlHasScripts}
+            />
           )}
 
           <PickedElementsDrawer
